@@ -1,0 +1,16 @@
+# Runtime secrets & installation state
+/config/config.php
+/storage/*.lock
+/storage/*.log
+/storage/cache/
+
+# Release archives
+*.zip
+*.tar.gz
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

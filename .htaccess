@@ -1,0 +1,32 @@
+# Lan2FA Apache Configuration
+Options -Indexes -MultiViews
+ServerSignature Off
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Pass Authorization header to PHP-FPM / CGI
+    RewriteCond %{HTTP:Authorization} .
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+    # Block direct web access to internal directories & hidden files
+    RewriteRule ^(app|config|storage|database|views)(/|$) - [F,L,NC]
+    RewriteRule (^|/)\.(?!well-known) - [F,L]
+    RewriteRule \.(sql|lock|log|bak|example|md)$ - [F,L,NC]
+
+    # Allow install.php directly (install.php enforces 403 once install.lock exists)
+    RewriteRule ^install\.php$ - [L]
+
+    # Serve existing static files directly (assets, manifest.json, etc.)
+    RewriteCond %{REQUEST_FILENAME} -f
+    RewriteRule ^ - [L]
+
+    # Route everything else through index.php
+    RewriteRule ^ index.php [L]
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+</IfModule>

@@ -1,0 +1,78 @@
+# Lan2FA Cloud Nginx Server Configuration Example
+# Place inside your http { ... } block or sites-enabled/lan2fa.conf
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name 2fa.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name 2fa.example.com;
+
+    root /var/www/lan2fa;
+    index index.php;
+
+    # SSL Certificates (replace with your Let's Encrypt / cert paths)
+    ssl_certificate     /etc/letsencrypt/live/2fa.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/2fa.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    # Allow encrypted vault uploads up to 6MB (API enforces 4MB decoded binary limit)
+    client_max_body_size 6M;
+
+    # Security Headers
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # Strictly deny direct access to sensitive directories & hidden files
+    location ~* ^/(app|config|storage|database|views)(/|$) {
+        deny all;
+        return 403;
+    }
+
+    location ~ /\.(?!well-known) {
+        deny all;
+        return 403;
+    }
+
+    location ~* \.(sql|lock|log|bak|example|md)$ {
+        deny all;
+        return 403;
+    }
+
+    # Static assets caching
+    location ^~ /assets/ {
+        expires 7d;
+        add_header Cache-Control "public, max-age=604800, immutable";
+        try_files $uri =404;
+    }
+
+    location = /manifest.json {
+        try_files $uri =404;
+    }
+
+    # Front controller & install.php
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ ^/(index|install|update)\.php$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
+        fastcgi_pass unix:/run/php/php8.2-fpm.sock;
+        fastcgi_intercept_errors off;
+    }
+
+    # Block any other PHP execution
+    location ~ \.php$ {
+        return 403;
+    }
+}
