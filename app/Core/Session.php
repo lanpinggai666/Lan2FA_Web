@@ -108,10 +108,12 @@ final class Session
         if (!is_string($expected) || $expected === '') {
             return false;
         }
+        $jsonData = Request::json();
+        $jsonCsrf = isset($jsonData['_csrf']) && is_string($jsonData['_csrf']) ? $jsonData['_csrf'] : '';
         $provided = $token
             ?? Request::header('X-CSRF-Token')
             ?? Request::post('_csrf')
-            ?? (string)(Request::json()['_csrf'] ?? '');
+            ?? $jsonCsrf;
 
         return is_string($provided) && $provided !== '' && hash_equals($expected, $provided);
     }

@@ -80,21 +80,43 @@ final class VaultService
     }
 
     /**
+     * Safe variant for web bootstrap when DB schema upgrade is still pending in /admin.
+     */
+    public static function tryGetOrCreateVaultKey(int $userId): ?string
+    {
+        try {
+            return self::getOrCreateVaultKey($userId);
+        } catch (\PDOException $e) {
+            if (in_array((string)$e->getCode(), ['42S02', '42S22'], true)) {
+                return null;
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * Computes the maximum device_lock_mode among all devices belonging to $userId EXCEPT $currentDeviceId.
      */
     public static function otherDevicesLockMode(int $userId, string $currentDeviceId = ''): string
     {
         $td = Database::table('device_sync_states');
-        if ($currentDeviceId !== '') {
-            $rows = Database::fetchAll(
-                "SELECT device_lock_mode FROM {$td} WHERE user_id = :uid AND device_id <> :did",
-                ['uid' => $userId, 'did' => $currentDeviceId]
-            );
-        } else {
-            $rows = Database::fetchAll(
-                "SELECT device_lock_mode FROM {$td} WHERE user_id = :uid",
-                ['uid' => $userId]
-            );
+        try {
+            if ($currentDeviceId !== '') {
+                $rows = Database::fetchAll(
+                    "SELECT device_lock_mode FROM {$td} WHERE user_id = :uid AND device_id <> :did",
+                    ['uid' => $userId, 'did' => $currentDeviceId]
+                );
+            } else {
+                $rows = Database::fetchAll(
+                    "SELECT device_lock_mode FROM {$td} WHERE user_id = :uid",
+                    ['uid' => $userId]
+                );
+            }
+        } catch (\PDOException $e) {
+            if (in_array((string)$e->getCode(), ['42S02', '42S22'], true)) {
+                return 'none';
+            }
+            throw $e;
         }
 
         $maxMode = 'none';
@@ -132,10 +154,21 @@ final class VaultService
     public static function getMetadata(int $userId, string $currentDeviceId = ''): array
     {
         $tv = Database::table('vaults');
-        $row = Database::fetchOne(
-            "SELECT revision, lock_mode, lock_required, updated_at FROM {$tv} WHERE user_id = :uid",
-            ['uid' => $userId]
-        );
+        try {
+            $row = Database::fetchOne(
+                "SELECT revision, lock_mode, lock_required, updated_at FROM {$tv} WHERE user_id = :uid",
+                ['uid' => $userId]
+            );
+        } catch (\PDOException $e) {
+            if (in_array((string)$e->getCode(), ['42S02', '42S22'], true)) {
+                $row = Database::fetchOne(
+                    "SELECT revision, lock_required, updated_at FROM {$tv} WHERE user_id = :uid",
+                    ['uid' => $userId]
+                );
+            } else {
+                throw $e;
+            }
+        }
         $otherMode = self::otherDevicesLockMode($userId, $currentDeviceId);
 
         if ($row === null) {
@@ -163,11 +196,23 @@ final class VaultService
     public static function getVault(int $userId, string $currentDeviceId = ''): array
     {
         $tv = Database::table('vaults');
-        $row = Database::fetchOne(
-            "SELECT revision, lock_mode, lock_required, checksum_sha256, payload_blob, updated_at
-             FROM {$tv} WHERE user_id = :uid",
-            ['uid' => $userId]
-        );
+        try {
+            $row = Database::fetchOne(
+                "SELECT revision, lock_mode, lock_required, checksum_sha256, payload_blob, updated_at
+                 FROM {$tv} WHERE user_id = :uid",
+                ['uid' => $userId]
+            );
+        } catch (\PDOException $e) {
+            if (in_array((string)$e->getCode(), ['42S02', '42S22'], true)) {
+                $row = Database::fetchOne(
+                    "SELECT revision, lock_required, checksum_sha256, payload_blob, updated_at
+                     FROM {$tv} WHERE user_id = :uid",
+                    ['uid' => $userId]
+                );
+            } else {
+                throw $e;
+            }
+        }
         $otherMode = self::otherDevicesLockMode($userId, $currentDeviceId);
 
         if ($row === null) {
@@ -179,8 +224,11 @@ final class VaultService
                 'lock_required'           => false,
                 'checksum_sha256'         => '',
                 'payload_b64'             => '',
-                'vault_key'               => self::getOrCreateVaultKey($userId),
             ];
+            $vk = self::tryGetOrCreateVaultKey($userId);
+            if ($vk !== null) {
+                $resp['vault_key'] = $vk;
+            }
             return $resp;
         }
 
@@ -196,7 +244,10 @@ final class VaultService
         ];
         // Strict rule: ONLY include vault_key when lock_mode === 'none'
         if ($lockMode === 'none') {
-            $resp['vault_key'] = self::getOrCreateVaultKey($userId);
+            $vk = self::tryGetOrCreateVaultKey($userId);
+            if ($vk !== null) {
+                $resp['vault_key'] = $vk;
+            }
         }
         return $resp;
     }
@@ -397,6 +448,17 @@ final class VaultService
                     'uid'   => $userId,
                 ]
             );
+
+            // When upgrading from 'none' to password/sync_password E2EE, purge server-held wrapped_vault_key
+            // so future downgrades must generate a fresh 256-bit key (prevents historical key reuse).
+            if ($currentMode === 'none' && $lockMode !== 'none') {
+                $tu = Database::table('users');
+                Database::execute(
+                    "UPDATE {$tu} SET wrapped_vault_key = NULL, updated_at = :now WHERE id = :uid",
+                    ['now' => $now, 'uid' => $userId]
+                );
+            }
+
             Database::commit();
 
             AuditLogger::log('vault_updated', $userId, [

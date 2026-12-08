@@ -19,11 +19,13 @@ if (is_file($lockFile)) {
     exit;
 }
 
-// Basic security headers for installer
+// Basic security headers for installer (with per-request CSP nonce)
+$cspNonce = base64_encode(random_bytes(16));
 header('X-Frame-Options: DENY');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: no-referrer');
 header('Cache-Control: no-store, no-cache, must-revalidate');
+header("Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-{$cspNonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
 
 $isHttps = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
     || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443
@@ -147,6 +149,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($host === '' || $dbName === '' || $user === '') {
             lan2fa_install_json(['ok' => false, 'message' => '请完整填写数据库地址、数据库名和用户名。'], 400);
         }
+        if (preg_match('/^[a-zA-Z0-9.\[\]:-]+$/', $host) !== 1 || preg_match('/^[a-zA-Z0-9_$-]{1,64}$/', $dbName) !== 1) {
+            lan2fa_install_json(['ok' => false, 'message' => '数据库主机或数据库名包含非法字符。'], 400);
+        }
         if ($port < 1 || $port > 65535) {
             lan2fa_install_json(['ok' => false, 'message' => '数据库端口无效。'], 400);
         }
@@ -190,7 +195,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $adminPass   = (string)($body['admin_password'] ?? '');
         $adminPass2  = (string)($body['admin_password_confirm'] ?? '');
 
-        if ($host === '' || $dbName === '' || $user === '' || !preg_match('/^[a-zA-Z0-9_]{0,32}$/', $prefix)) {
+        if (
+            $host === ''
+            || $dbName === ''
+            || $user === ''
+            || preg_match('/^[a-zA-Z0-9.\[\]:-]+$/', $host) !== 1
+            || preg_match('/^[a-zA-Z0-9_$-]{1,64}$/', $dbName) !== 1
+            || !preg_match('/^[a-zA-Z0-9_]{0,32}$/', $prefix)
+        ) {
             lan2fa_install_json(['ok' => false, 'message' => '数据库参数不合法，请返回第 2 步检查。'], 400);
         }
         if ($siteUrl === '' || !preg_match('#^https?://#i', $siteUrl)) {
@@ -274,6 +286,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'uris' => '["lan2fa://oauth/callback","lan2fa://callback"]',
                 'now'  => $now,
             ]);
+            $stmtClient->execute([
+                'cid'  => 'lan2fa-extension',
+                'name' => 'Lan2FA 浏览器扩展',
+                'uris' => '["https://*.chromiumapp.org/*","https://*.extensions.allizom.org/*","chrome-extension://*/*","moz-extension://*/*"]',
+                'now'  => $now,
+            ]);
 
             // 5. Save optional settings (encrypting secrets at rest with APP_SECRET)
             $secretKeys = [
@@ -287,6 +305,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $settingFields = [
                 'site_name'               => $siteName,
                 'api_key_enabled'         => '1',
+                'registration_enabled'    => '1',
                 'google_client_id'        => trim((string)($body['google_client_id'] ?? '')),
                 'google_client_secret'    => trim((string)($body['google_client_secret'] ?? '')),
                 'microsoft_client_id'     => trim((string)($body['microsoft_client_id'] ?? '')),
@@ -329,11 +348,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // 6. Write config/config.php
             $configArray = [
                 'app' => [
-                    'name'        => $siteName,
-                    'url'         => $siteUrl,
-                    'secret'      => $appSecretHex,
-                    'debug'       => false,
-                    'trust_proxy' => false,
+                    'name'               => $siteName,
+                    'url'                => $siteUrl,
+                    'secret'             => $appSecretHex,
+                    'debug'              => false,
+                    'trust_proxy'        => false,
+                    'trusted_proxies'    => [],
+                    'proxy_ip_header'    => '',
+                    'allow_private_smtp' => false,
                 ],
                 'db' => [
                     'host'     => $host,
@@ -345,15 +367,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'charset'  => 'utf8mb4',
                 ],
             ];
+            $configPath = LAN2FA_ROOT . '/config/config.php';
             $configPhp = "<?php\ndeclare(strict_types=1);\n\nif (!defined('LAN2FA_ROOT')) {\n    http_response_code(403);\n    exit('Forbidden');\n}\n\nreturn " . var_export($configArray, true) . ";\n";
-            if (file_put_contents(LAN2FA_ROOT . '/config/config.php', $configPhp, LOCK_EX) === false) {
+            if (file_put_contents($configPath, $configPhp, LOCK_EX) === false) {
                 throw new \RuntimeException('无法写入 config/config.php，请检查目录权限。');
             }
-            @chmod(LAN2FA_ROOT . '/config/config.php', 0640);
+            @chmod($configPath, 0640);
 
             // 7. Create storage/install.lock
             $lockContent = 'Installed at ' . gmdate('c') . "\n";
             if (file_put_contents($lockFile, $lockContent, LOCK_EX) === false) {
+                @unlink($configPath);
                 throw new \RuntimeException('无法写入 storage/install.lock，请检查 storage/ 目录权限。');
             }
 
@@ -603,7 +627,7 @@ $detectedUrl = $detectedScheme . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');
     </div>
   </div>
 
-  <script type="module">
+  <script type="module" nonce="<?= htmlspecialchars($cspNonce, ENT_QUOTES, 'UTF-8') ?>">
     import { createFluentSelect } from '/assets/js/dropdown.js';
     const CSRF = <?= json_encode($installCsrf, JSON_UNESCAPED_SLASHES) ?>;
     const steps = document.querySelectorAll('.wizard-step');

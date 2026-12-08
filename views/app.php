@@ -142,7 +142,7 @@ $isAdmin = (($bootstrap['user']['role'] ?? '') === 'admin');
   <!-- Hidden File Inputs -->
   <input type="file" id="fileBatchImages" accept="image/*" multiple hidden>
   <input type="file" id="fileBackupImport" accept=".lanp,.json,.txt" hidden>
-  <input type="file" id="fileCustomLogo" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden>
+  <input type="file" id="fileCustomLogo" accept="image/png,image/jpeg,image/webp" hidden>
 
   <!-- App Lock Overlay -->
   <div class="lock-screen" id="appLockOverlay" hidden>

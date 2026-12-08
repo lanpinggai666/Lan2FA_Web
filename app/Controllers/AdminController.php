@@ -6,6 +6,7 @@ namespace Lan2FA\Controllers;
 use Lan2FA\Core\AuditLogger;
 use Lan2FA\Core\Config;
 use Lan2FA\Core\Database;
+use Lan2FA\Core\RateLimiter;
 use Lan2FA\Core\Request;
 use Lan2FA\Core\Response;
 use Lan2FA\Core\Security;
@@ -14,6 +15,7 @@ use Lan2FA\Services\AuthService;
 use Lan2FA\Services\CaptchaVerifier;
 use Lan2FA\Services\Mailer;
 use Lan2FA\Services\SettingsService;
+use Lan2FA\Services\UpgradeService;
 
 if (!defined('LAN2FA_ROOT')) {
     http_response_code(403);
@@ -48,15 +50,38 @@ final class AdminController
         );
 
         Response::view('admin', [
-            'admin'        => $admin,
-            'siteName'     => SettingsService::get('site_name', 'Lan2FA Cloud'),
-            'siteUrl'      => Config::siteUrl(),
-            'settings'     => SettingsService::all(),
-            'stats'        => $stats,
-            'recentLogs'   => $recentLogs,
-            'oauthClients' => $oauthClients,
-            'csrfToken'    => Session::csrfToken(),
+            'admin'         => $admin,
+            'siteName'      => SettingsService::get('site_name', 'Lan2FA Cloud'),
+            'siteUrl'       => Config::siteUrl(),
+            'settings'      => SettingsService::all(),
+            'stats'         => $stats,
+            'recentLogs'    => $recentLogs,
+            'oauthClients'  => $oauthClients,
+            'upgradeStatus' => UpgradeService::checkStatus(),
+            'csrfToken'     => Session::csrfToken(),
         ], 200, CaptchaVerifier::activeProvider());
+    }
+
+    public static function runUpgrade(): void
+    {
+        Session::requireCsrf(true);
+        $admin = AuthService::requireAdmin(true);
+        RateLimiter::enforce('admin_upgrade', (string)$admin['id'], 10, 300);
+
+        try {
+            $result = UpgradeService::run((int)$admin['id']);
+            Response::json([
+                'ok'      => true,
+                'message' => '系统与数据库更新完成。',
+                'logs'    => $result['logs'],
+                'status'  => $result['status'],
+            ]);
+        } catch (\Throwable $e) {
+            Response::json([
+                'error'   => 'upgrade_failed',
+                'message' => '更新失败：' . $e->getMessage(),
+            ], 500);
+        }
     }
 
     public static function saveSettings(): void
@@ -68,6 +93,7 @@ final class AdminController
         $allowed = [
             'site_name',
             'api_key_enabled',
+            'registration_enabled',
             'google_client_id',
             'google_client_secret',
             'microsoft_client_id',
@@ -99,6 +125,9 @@ final class AdminController
         if (isset($toSave['api_key_enabled'])) {
             $toSave['api_key_enabled'] = ($toSave['api_key_enabled'] === '0' || strtolower($toSave['api_key_enabled']) === 'false') ? '0' : '1';
         }
+        if (isset($toSave['registration_enabled'])) {
+            $toSave['registration_enabled'] = ($toSave['registration_enabled'] === '0' || strtolower($toSave['registration_enabled']) === 'false') ? '0' : '1';
+        }
 
         if (isset($toSave['captcha_provider']) && !in_array($toSave['captcha_provider'], ['none', 'turnstile', 'geetest', 'hcaptcha'], true)) {
             $toSave['captcha_provider'] = 'none';
@@ -117,19 +146,60 @@ final class AdminController
     {
         Session::requireCsrf(true);
         $admin = AuthService::requireAdmin(true);
+        RateLimiter::enforce('admin_smtp_test', (string)$admin['id'], 10, 300);
+
         $body = Request::input();
         $to = Security::normalizeEmail((string)($body['test_email'] ?? $admin['email']));
         if ($to === null) {
             Response::json(['error' => 'invalid_email', 'message' => '测试收件邮箱格式不正确。'], 400);
         }
 
+        $savedHost = trim(SettingsService::get('smtp_host'));
+        $savedPort = trim(SettingsService::get('smtp_port', '465'));
+        $savedUser = trim(SettingsService::get('smtp_user'));
+        $savedEnc  = strtolower(trim(SettingsService::get('smtp_encryption', 'ssl')));
+
+        $reqHost = trim((string)($body['smtp_host'] ?? $savedHost));
+        $reqPort = trim((string)($body['smtp_port'] ?? $savedPort));
+        $reqUser = trim((string)($body['smtp_user'] ?? $savedUser));
+        $reqEnc  = strtolower(trim((string)($body['smtp_encryption'] ?? $savedEnc)));
+        if (!in_array($reqEnc, ['ssl', 'tls', 'none'], true)) {
+            $reqEnc = 'ssl';
+        }
+
+        $reqFrom = Security::normalizeEmail((string)($body['smtp_from_email'] ?? SettingsService::get('smtp_from_email')));
+        if ($reqFrom === null) {
+            Response::json(['error' => 'invalid_from_email', 'message' => '发件人邮箱格式不正确。'], 400);
+        }
+
+        $submittedPass = (string)($body['smtp_pass'] ?? '');
+        $connectionChanged = (
+            strcasecmp($reqHost, $savedHost) !== 0
+            || $reqPort !== $savedPort
+            || $reqUser !== $savedUser
+            || $reqEnc !== $savedEnc
+        );
+
+        // Security: NEVER send stored decrypted smtp_pass to a modified host/port/user/encryption target
+        if ($submittedPass === '' && $connectionChanged) {
+            if ($reqUser !== '') {
+                Response::json([
+                    'error'   => 'password_required',
+                    'message' => '修改 SMTP 服务器、端口、加密方式或账号后，请重新输入 SMTP 密码再进行测试。',
+                ], 400);
+            }
+            $effectivePass = '';
+        } else {
+            $effectivePass = $submittedPass !== '' ? $submittedPass : SettingsService::get('smtp_pass');
+        }
+
         $override = [
-            'smtp_host'       => (string)($body['smtp_host'] ?? SettingsService::get('smtp_host')),
-            'smtp_port'       => (string)($body['smtp_port'] ?? SettingsService::get('smtp_port', '465')),
-            'smtp_user'       => (string)($body['smtp_user'] ?? SettingsService::get('smtp_user')),
-            'smtp_pass'       => ((string)($body['smtp_pass'] ?? '')) !== '' ? (string)$body['smtp_pass'] : SettingsService::get('smtp_pass'),
-            'smtp_encryption' => (string)($body['smtp_encryption'] ?? SettingsService::get('smtp_encryption', 'ssl')),
-            'smtp_from_email' => (string)($body['smtp_from_email'] ?? SettingsService::get('smtp_from_email')),
+            'smtp_host'       => $reqHost,
+            'smtp_port'       => $reqPort,
+            'smtp_user'       => $reqUser,
+            'smtp_pass'       => $effectivePass,
+            'smtp_encryption' => $reqEnc,
+            'smtp_from_email' => $reqFrom,
             'smtp_from_name'  => (string)($body['smtp_from_name'] ?? SettingsService::get('smtp_from_name', 'Lan2FA Cloud')),
         ];
 

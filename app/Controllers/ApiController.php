@@ -37,8 +37,8 @@ final class ApiController
 
     public static function verify(): void
     {
-        $auth = AuthService::authenticateApiRequest(true, false);
-        $deviceId = $auth['device_id'] ?? Request::deviceId();
+        $auth = AuthService::authenticateApiRequest(true, false, 'vault:sync');
+        $deviceId = (string)$auth['device_id'];
         $meta = VaultService::getMetadata($auth['user_id'], $deviceId);
         $requestVaultKey = Request::query('request_vault_key') === '1';
 
@@ -65,17 +65,17 @@ final class ApiController
 
     public static function getVault(): void
     {
-        $auth = AuthService::authenticateApiRequest(true, false);
+        $auth = AuthService::authenticateApiRequest(true, false, 'vault:sync');
         RateLimiter::enforce('vault_get_user', (string)$auth['user_id'], 120, 60);
 
-        $deviceId = $auth['device_id'] ?? Request::deviceId();
+        $deviceId = (string)$auth['device_id'];
         $vault = VaultService::getVault($auth['user_id'], $deviceId);
         Response::json($vault, 200);
     }
 
     public static function putVault(): void
     {
-        $auth = AuthService::authenticateApiRequest(true, true);
+        $auth = AuthService::authenticateApiRequest(true, true, 'vault:sync');
         RateLimiter::enforce('vault_put_user', (string)$auth['user_id'], 60, 60);
 
         $body = Request::json();
@@ -84,7 +84,8 @@ final class ApiController
             : -1;
         $payloadB64      = (string)($body['payload_b64'] ?? '');
         $checksum        = (string)($body['checksum_sha256'] ?? '');
-        $deviceId        = trim((string)($body['device_id'] ?? $auth['device_id'] ?? Request::deviceId()));
+        // Security: always use authenticated/bound device_id; never allow request body to spoof another device's ID
+        $deviceId        = (string)$auth['device_id'];
         $deviceLockMode  = array_key_exists('device_lock_mode', $body) ? trim((string)$body['device_lock_mode']) : null;
         $lockMode        = array_key_exists('lock_mode', $body) ? trim((string)$body['lock_mode']) : null;
         $legacyLock      = array_key_exists('lock_enabled', $body) ? (bool)$body['lock_enabled'] : null;

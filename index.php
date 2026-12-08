@@ -56,5 +56,6 @@ $router->delete('/api/web/account/identities/{provider}', static fn (array $p) =
 $router->get('/admin', static fn () => AdminController::index());
 $router->post('/api/admin/settings', static fn () => AdminController::saveSettings());
 $router->post('/api/admin/smtp/test', static fn () => AdminController::testSmtp());
+$router->post('/api/admin/upgrade', static fn () => AdminController::runUpgrade());
 
 $router->dispatch();

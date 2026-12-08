@@ -92,8 +92,13 @@ final class AuthController
 
         $t = Database::table('users');
         $user = Database::fetchOne("SELECT * FROM {$t} WHERE email = :email", ['email' => $email]);
-        if ($user === null || empty($user['password_hash']) || !Security::verifyPassword($password, (string)$user['password_hash'])) {
+        if ($user === null || empty($user['password_hash'])) {
+            Security::verifyDummyPassword($password);
             AuditLogger::log('password_login_failed', $user ? (int)$user['id'] : null);
+            Response::json(['error' => 'invalid_credentials', 'message' => '邮箱或密码不正确。'], 401);
+        }
+        if (!Security::verifyPassword($password, (string)$user['password_hash'])) {
+            AuditLogger::log('password_login_failed', (int)$user['id']);
             Response::json(['error' => 'invalid_credentials', 'message' => '邮箱或密码不正确。'], 401);
         }
         if ((int)$user['is_active'] !== 1) {
@@ -199,18 +204,19 @@ final class AuthController
                 );
                 $label = $provider === 'google' ? 'Google' : 'Microsoft';
                 Session::set('auth_flash_success', "已绑定 {$label} 账号（{$profile['email']}）");
-                Response::redirect($profile['return_to']);
+                Response::redirect(Security::sanitizeReturnTo((string)$profile['return_to']));
             }
 
             $user = AuthService::findOrCreateByOAuthIdentity(
                 $profile['provider'],
                 $profile['sub'],
                 $profile['email'],
-                $profile['display_name']
+                $profile['display_name'],
+                (bool)($profile['email_verified'] ?? false)
             );
             Session::loginUser((int)$user['id'], (string)$user['role']);
             AuditLogger::log('oauth_social_login', (int)$user['id'], ['provider' => $provider]);
-            Response::redirect($profile['return_to']);
+            Response::redirect(Security::sanitizeReturnTo((string)$profile['return_to']));
         } catch (\Throwable $e) {
             error_log('[Lan2FA OAuthCallback] ' . $e->getMessage());
             Session::set('auth_flash_error', $e->getMessage());

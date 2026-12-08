@@ -54,7 +54,10 @@ final class Config
             return $url;
         }
         $scheme = Request::isHttps() ? 'https' : 'http';
-        $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+        $rawHost = trim((string)($_SERVER['HTTP_HOST'] ?? 'localhost'));
+        $host = (preg_match('/^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*|\[[0-9a-fA-F:]+\])(?::\d{1,5})?$/', $rawHost) === 1)
+            ? $rawHost
+            : 'localhost';
         return $scheme . '://' . $host;
     }
 }

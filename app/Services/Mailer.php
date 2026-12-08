@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 namespace Lan2FA\Services;
 
+use Lan2FA\Core\Config;
+use Lan2FA\Core\Security;
+
 if (!defined('LAN2FA_ROOT')) {
     http_response_code(403);
     exit('Forbidden');
@@ -62,25 +65,43 @@ HTML;
         if ($port < 1 || $port > 65535) {
             throw new \RuntimeException('SMTP 端口无效。');
         }
+        $normalizedTo = Security::normalizeEmail($toEmail);
+        $normalizedFrom = Security::normalizeEmail($fromEmail);
+        if ($normalizedTo === null || $normalizedFrom === null) {
+            throw new \InvalidArgumentException('发件人或收件人邮箱格式无效。');
+        }
+        $toEmail = $normalizedTo;
+        $fromEmail = $normalizedFrom;
+
         // Prevent SMTP header injection
-        if (preg_match('/[\r\n]/', $toEmail) || preg_match('/[\r\n]/', $fromEmail) || preg_match('/[\r\n]/', $subject)) {
+        if (preg_match('/[\r\n]/', $subject) || preg_match('/[\r\n]/', $fromName)) {
             throw new \InvalidArgumentException('邮件头包含非法换行字符。');
         }
+        if (preg_match('/^[a-zA-Z0-9.\[\]:-]+$/', $host) !== 1 || str_contains($host, '..')) {
+            throw new \InvalidArgumentException('SMTP 主机地址格式无效。');
+        }
+
+        // SSRF defense: resolve SMTP host and verify destination IP is public unless explicitly allowed in config.php
+        $connectIp = self::resolveValidatedSmtpTarget($host);
+        $peerName = trim($host, '[]');
+        $targetAddr = str_contains($connectIp, ':') ? "[{$connectIp}]" : $connectIp;
 
         $transport = $enc === 'ssl' ? 'ssl://' : 'tcp://';
         $ctx = stream_context_create([
             'ssl' => [
                 'verify_peer'       => true,
                 'verify_peer_name'  => true,
+                'peer_name'         => $peerName,
                 'allow_self_signed' => false,
             ],
         ]);
 
         $errno = 0;
         $errstr = '';
-        $sock = @stream_socket_client($transport . $host . ':' . $port, $errno, $errstr, 15, STREAM_CLIENT_CONNECT, $ctx);
+        $sock = @stream_socket_client($transport . $targetAddr . ':' . $port, $errno, $errstr, 15, STREAM_CLIENT_CONNECT, $ctx);
         if (!$sock) {
-            throw new \RuntimeException("无法连接 SMTP 服务器 ({$host}:{$port}): {$errstr} ({$errno})");
+            error_log("[Lan2FA Mailer] SMTP connect failed ({$host}:{$port} -> {$connectIp}): {$errstr} ({$errno})");
+            throw new \RuntimeException('无法连接 SMTP 服务器，请检查服务器地址、端口及加密方式。');
         }
         stream_set_timeout($sock, 15);
 
@@ -151,8 +172,52 @@ HTML;
         }
         $code = (int)substr($response, 0, 3);
         if (!in_array($code, $expectedCodes, true)) {
-            throw new \RuntimeException('SMTP 服务器返回异常: ' . trim($response));
+            error_log('[Lan2FA Mailer] Unexpected SMTP reply: ' . trim($response));
+            throw new \RuntimeException("SMTP 服务器返回异常状态码 ({$code})，请检查认证信息与发件配置。");
         }
         return $response;
+    }
+
+    /**
+     * Resolves and validates SMTP host against SSRF (blocks loopback, private, and reserved ranges by default).
+     */
+    private static function resolveValidatedSmtpTarget(string $host): string
+    {
+        $allowPrivate = (bool)Config::get('app.allow_private_smtp', false);
+        $bare = trim($host, '[]');
+
+        if (filter_var($bare, FILTER_VALIDATE_IP) !== false) {
+            if (!$allowPrivate && !Security::isPublicIp($bare)) {
+                throw new \InvalidArgumentException('出于安全限制，禁止连接内网或回环地址的 SMTP 服务器。');
+            }
+            return $bare;
+        }
+
+        $ips = [];
+        $v4 = @gethostbynamel($bare);
+        if (is_array($v4)) {
+            $ips = array_merge($ips, $v4);
+        }
+        if (function_exists('dns_get_record')) {
+            $aaaa = @dns_get_record($bare, DNS_AAAA);
+            if (is_array($aaaa)) {
+                foreach ($aaaa as $rec) {
+                    if (!empty($rec['ipv6']) && is_string($rec['ipv6'])) {
+                        $ips[] = $rec['ipv6'];
+                    }
+                }
+            }
+        }
+        $ips = array_values(array_unique($ips));
+        if (empty($ips)) {
+            throw new \RuntimeException('无法解析 SMTP 服务器域名。');
+        }
+
+        foreach ($ips as $ip) {
+            if (!$allowPrivate && !Security::isPublicIp($ip)) {
+                throw new \InvalidArgumentException('SMTP 域名解析指向受限的内网或保留地址，已拒绝连接。');
+            }
+        }
+        return $ips[0];
     }
 }

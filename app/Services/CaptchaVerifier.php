@@ -100,7 +100,7 @@ final class CaptchaVerifier
         $captchaKey = SettingsService::get('geetest_captcha_key');
         $signToken  = hash_hmac('sha256', $lotNumber, $captchaKey);
 
-        $url = 'http://gcaptcha4.geetest.com/validate?captcha_id=' . rawurlencode($captchaId);
+        $url = 'https://gcaptcha4.geetest.com/validate?captcha_id=' . rawurlencode($captchaId);
         $res = self::httpPostForm($url, [
             'lot_number'     => $lotNumber,
             'captcha_output' => $captchaOutput,
@@ -141,6 +141,9 @@ final class CaptchaVerifier
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 8,
             CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
         ]);
         $raw = curl_exec($ch);

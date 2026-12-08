@@ -17,6 +17,8 @@ if (!defined('LAN2FA_ROOT')) {
  */
 final class OAuthProviderService
 {
+    private const MS_PERSONAL_TENANT_ID = '9188040d-6c67-4c5b-b112-36a304b66dad';
+
     public static function buildAuthUrl(string $provider, string $returnTo = '/', string $mode = 'login', ?int $bindUserId = null): string
     {
         if (!in_array($provider, ['google', 'microsoft'], true)) {
@@ -64,7 +66,7 @@ final class OAuthProviderService
         if ($clientId === '' || SettingsService::get('microsoft_client_secret') === '') {
             throw new \RuntimeException('Microsoft 登录尚未配置。');
         }
-        $tenant = preg_replace('/[^a-zA-Z0-9.-]/', '', SettingsService::get('microsoft_tenant', 'common')) ?: 'common';
+        $tenant = self::sanitizeMicrosoftTenant(SettingsService::get('microsoft_tenant', 'common'));
         $params = [
             'client_id'             => $clientId,
             'redirect_uri'          => $callback,
@@ -81,7 +83,7 @@ final class OAuthProviderService
     }
 
     /**
-     * Handles callback, verifies state/nonce/PKCE, exchanges code, verifies email, returns profile + return_to.
+     * Handles callback, verifies state/nonce/PKCE/ID token claims, verifies email ownership, returns profile + return_to.
      */
     public static function handleCallback(string $provider, string $code, string $state): array
     {
@@ -104,8 +106,9 @@ final class OAuthProviderService
         $bindUserId   = isset($saved['bind_user_id']) ? (int)$saved['bind_user_id'] : null;
 
         if ($provider === 'google') {
+            $googleClientId = SettingsService::get('google_client_id');
             $tokenRes = self::postForm('https://oauth2.googleapis.com/token', [
-                'client_id'     => SettingsService::get('google_client_id'),
+                'client_id'     => $googleClientId,
                 'client_secret' => SettingsService::get('google_client_secret'),
                 'code'          => $code,
                 'code_verifier' => $verifier,
@@ -118,8 +121,18 @@ final class OAuthProviderService
                 throw new \RuntimeException('Google 令牌换取失败。');
             }
             $claims = self::decodeJwtPayload($idToken);
-            if (($claims['nonce'] ?? '') !== $nonce) {
+            if ($nonce === '' || !hash_equals($nonce, (string)($claims['nonce'] ?? ''))) {
                 throw new \RuntimeException('Google Nonce 校验失败。');
+            }
+            $aud = (string)($claims['aud'] ?? '');
+            $iss = (string)($claims['iss'] ?? '');
+            $exp = (int)($claims['exp'] ?? 0);
+            if (
+                !hash_equals($googleClientId, $aud)
+                || !in_array($iss, ['https://accounts.google.com', 'accounts.google.com'], true)
+                || $exp <= time() - 60
+            ) {
+                throw new \RuntimeException('Google ID Token 声明校验失败。');
             }
             // Verify userinfo directly with Google over TLS using access_token
             $profile = self::getJson('https://openidconnect.googleapis.com/v1/userinfo', $accessToken);
@@ -130,20 +143,22 @@ final class OAuthProviderService
                 throw new \RuntimeException('您的 Google 账户未提供已验证邮箱，无法登录。');
             }
             return [
-                'provider'     => 'google',
-                'sub'          => $sub,
-                'email'        => $email,
-                'display_name' => trim((string)($profile['name'] ?? explode('@', $email)[0])),
-                'return_to'    => $returnTo,
-                'mode'         => $mode,
-                'bind_user_id' => $bindUserId,
+                'provider'       => 'google',
+                'sub'            => $sub,
+                'email'          => $email,
+                'email_verified' => true,
+                'display_name'   => trim((string)($profile['name'] ?? explode('@', $email)[0])),
+                'return_to'      => $returnTo,
+                'mode'           => $mode,
+                'bind_user_id'   => $bindUserId,
             ];
         }
 
         // Microsoft callback
-        $tenant = preg_replace('/[^a-zA-Z0-9.-]/', '', SettingsService::get('microsoft_tenant', 'common')) ?: 'common';
+        $msClientId = SettingsService::get('microsoft_client_id');
+        $tenant = self::sanitizeMicrosoftTenant(SettingsService::get('microsoft_tenant', 'common'));
         $tokenRes = self::postForm("https://login.microsoftonline.com/{$tenant}/oauth2/v2.0/token", [
-            'client_id'     => SettingsService::get('microsoft_client_id'),
+            'client_id'     => $msClientId,
             'client_secret' => SettingsService::get('microsoft_client_secret'),
             'code'          => $code,
             'code_verifier' => $verifier,
@@ -157,34 +172,71 @@ final class OAuthProviderService
             throw new \RuntimeException('Microsoft 令牌换取失败。');
         }
         $claims = self::decodeJwtPayload($idToken);
-        if (($claims['nonce'] ?? '') !== $nonce) {
+        if ($nonce === '' || !hash_equals($nonce, (string)($claims['nonce'] ?? ''))) {
             throw new \RuntimeException('Microsoft Nonce 校验失败。');
         }
+        $aud = (string)($claims['aud'] ?? '');
+        $tid = trim((string)($claims['tid'] ?? ''));
+        $iss = (string)($claims['iss'] ?? '');
+        $exp = (int)($claims['exp'] ?? 0);
+        if (
+            !hash_equals($msClientId, $aud)
+            || $tid === ''
+            || $exp <= time() - 60
+            || !hash_equals("https://login.microsoftonline.com/{$tid}/v2.0", $iss)
+        ) {
+            throw new \RuntimeException('Microsoft ID Token 声明校验失败。');
+        }
+
         $sub = trim((string)($claims['oid'] ?? $claims['sub'] ?? ''));
         $graph = self::getJson('https://graph.microsoft.com/v1.0/me', $accessToken);
-        $rawEmail = (string)($graph['mail'] ?? $graph['userPrincipalName'] ?? $claims['email'] ?? $claims['preferred_username'] ?? '');
+
+        // nOAuth defense: Entra ID Graph `mail` attribute is mutable & unverified in arbitrary multi-tenant directories.
+        // Consider email verified ONLY if:
+        //  1) Personal Microsoft consumer account (MSA tenant), OR
+        //  2) Explicit xms_edov (email domain owner verified) claim is true/1, OR
+        //  3) Site admin locked microsoft_tenant to their own specific single tenant.
+        $isPersonalMsa = strcasecmp($tid, self::MS_PERSONAL_TENANT_ID) === 0;
+        $xmsEdov = $claims['xms_edov'] ?? null;
+        $edovVerified = ($xmsEdov === true || $xmsEdov === 1 || $xmsEdov === '1');
+        $isSingleTenant = !in_array(strtolower($tenant), ['common', 'organizations', 'consumers'], true);
+        $emailVerified = $isPersonalMsa || $edovVerified || $isSingleTenant;
+
+        // When verified, prefer ID token email/preferred_username or Graph mail; otherwise prefer UPN over mutable mail
+        $rawEmail = $emailVerified
+            ? (string)($claims['email'] ?? $graph['mail'] ?? $graph['userPrincipalName'] ?? $claims['preferred_username'] ?? '')
+            : (string)($graph['userPrincipalName'] ?? $claims['preferred_username'] ?? $graph['mail'] ?? '');
         $email = Security::normalizeEmail($rawEmail);
         if ($email === null || $sub === '') {
             throw new \RuntimeException('Microsoft 账户未返回有效邮箱，无法登录。');
         }
         return [
-            'provider'     => 'microsoft',
-            'sub'          => $sub,
-            'email'        => $email,
-            'display_name' => trim((string)($graph['displayName'] ?? $claims['name'] ?? explode('@', $email)[0])),
-            'return_to'    => $returnTo,
-            'mode'         => $mode,
-            'bind_user_id' => $bindUserId,
+            'provider'       => 'microsoft',
+            'sub'            => $sub,
+            'email'          => $email,
+            'email_verified' => $emailVerified,
+            'display_name'   => trim((string)($graph['displayName'] ?? $claims['name'] ?? explode('@', $email)[0])),
+            'return_to'      => $returnTo,
+            'mode'           => $mode,
+            'bind_user_id'   => $bindUserId,
         ];
+    }
+
+    private static function sanitizeMicrosoftTenant(string $raw): string
+    {
+        $clean = trim($raw);
+        if ($clean === '' || str_contains($clean, '..')) {
+            return 'common';
+        }
+        if (preg_match('/^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/', $clean) !== 1) {
+            return 'common';
+        }
+        return $clean;
     }
 
     private static function sanitizeReturnTo(string $returnTo): string
     {
-        // Only allow relative paths on our own origin (prevents Open Redirect)
-        if ($returnTo === '' || !str_starts_with($returnTo, '/') || str_starts_with($returnTo, '//')) {
-            return '/';
-        }
-        return $returnTo;
+        return Security::sanitizeReturnTo($returnTo);
     }
 
     private static function decodeJwtPayload(string $jwt): array
@@ -213,6 +265,9 @@ final class OAuthProviderService
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 12,
             CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
         ]);
         $raw = curl_exec($ch);
@@ -234,6 +289,9 @@ final class OAuthProviderService
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 12,
             CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_HTTPHEADER     => [
                 'Authorization: Bearer ' . $bearer,
                 'Accept: application/json',

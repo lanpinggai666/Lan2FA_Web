@@ -28,47 +28,74 @@ final class RateLimiter
             Database::execute("DELETE FROM {$table} WHERE expires_at < :now", ['now' => $now]);
         }
 
-        $row = Database::fetchOne(
-            "SELECT hits, window_start, expires_at FROM {$table} WHERE bucket_key = :k",
-            ['k' => $bucketKey]
-        );
+        // Ensure bucket row exists atomically without race errors, then lock with FOR UPDATE
+        $ownTx = !Database::pdo()->inTransaction();
+        if ($ownTx) {
+            Database::beginTransaction();
+        }
 
-        if ($row === null || (int)$row['expires_at'] <= $now) {
-            $expiresAt = $now + $windowSeconds;
+        try {
             Database::execute(
-                "INSERT INTO {$table} (bucket_key, hits, window_start, expires_at)
-                 VALUES (:k, 1, :ws, :exp)
-                 ON DUPLICATE KEY UPDATE hits = 1, window_start = VALUES(window_start), expires_at = VALUES(expires_at)",
-                ['k' => $bucketKey, 'ws' => $now, 'exp' => $expiresAt]
+                "INSERT IGNORE INTO {$table} (bucket_key, hits, window_start, expires_at)
+                 VALUES (:k, 0, 0, 0)",
+                ['k' => $bucketKey]
             );
+
+            $row = Database::fetchOne(
+                "SELECT hits, window_start, expires_at FROM {$table} WHERE bucket_key = :k FOR UPDATE",
+                ['k' => $bucketKey]
+            );
+
+            if ($row === null || (int)$row['expires_at'] <= $now) {
+                $expiresAt = $now + $windowSeconds;
+                Database::execute(
+                    "UPDATE {$table} SET hits = 1, window_start = :ws, expires_at = :exp WHERE bucket_key = :k",
+                    ['ws' => $now, 'exp' => $expiresAt, 'k' => $bucketKey]
+                );
+                if ($ownTx) {
+                    Database::commit();
+                }
+                return [
+                    'allowed'     => true,
+                    'remaining'   => max(0, $maxHits - 1),
+                    'retry_after' => 0,
+                ];
+            }
+
+            $hits = (int)$row['hits'];
+            $expiresAt = (int)$row['expires_at'];
+
+            if ($hits >= $maxHits) {
+                if ($ownTx) {
+                    Database::commit();
+                }
+                return [
+                    'allowed'     => false,
+                    'remaining'   => 0,
+                    'retry_after' => max(1, $expiresAt - $now),
+                ];
+            }
+
+            Database::execute(
+                "UPDATE {$table} SET hits = hits + 1 WHERE bucket_key = :k",
+                ['k' => $bucketKey]
+            );
+
+            if ($ownTx) {
+                Database::commit();
+            }
+
             return [
                 'allowed'     => true,
-                'remaining'   => max(0, $maxHits - 1),
+                'remaining'   => max(0, $maxHits - $hits - 1),
                 'retry_after' => 0,
             ];
+        } catch (\Throwable $e) {
+            if ($ownTx) {
+                Database::rollBack();
+            }
+            throw $e;
         }
-
-        $hits = (int)$row['hits'];
-        $expiresAt = (int)$row['expires_at'];
-
-        if ($hits >= $maxHits) {
-            return [
-                'allowed'     => false,
-                'remaining'   => 0,
-                'retry_after' => max(1, $expiresAt - $now),
-            ];
-        }
-
-        Database::execute(
-            "UPDATE {$table} SET hits = hits + 1 WHERE bucket_key = :k",
-            ['k' => $bucketKey]
-        );
-
-        return [
-            'allowed'     => true,
-            'remaining'   => max(0, $maxHits - $hits - 1),
-            'retry_after' => 0,
-        ];
     }
 
     public static function enforce(string $scope, string $identifier, int $maxHits, int $windowSeconds): void

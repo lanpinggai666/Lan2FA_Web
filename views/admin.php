@@ -13,13 +13,15 @@ $has = static fn (string $k): bool => !empty($settings[$k]);
 $cap = (string)($settings['captcha_provider'] ?? 'none');
 $enc = strtolower((string)($settings['smtp_encryption'] ?? 'ssl'));
 $apiKeyEnabled = ((string)($settings['api_key_enabled'] ?? '1')) !== '0';
+$registrationEnabled = ((string)($settings['registration_enabled'] ?? '1')) !== '0';
 
 $adminData = json_encode([
-    'csrf_token'       => $csrfToken,
-    'admin_email'      => $admin['email'],
-    'api_key_enabled'  => $apiKeyEnabled ? '1' : '0',
-    'smtp_encryption'  => $enc,
-    'captcha_provider' => $cap,
+    'csrf_token'           => $csrfToken,
+    'admin_email'          => $admin['email'],
+    'api_key_enabled'      => $apiKeyEnabled ? '1' : '0',
+    'registration_enabled' => $registrationEnabled ? '1' : '0',
+    'smtp_encryption'      => $enc,
+    'captcha_provider'     => $cap,
 ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 ?>
 <!DOCTYPE html>
@@ -51,7 +53,49 @@ $adminData = json_encode([
       <div class="kv-card"><div class="kv-label">注册用户</div><div class="kv-value"><?= (int)$stats['users'] ?></div></div>
       <div class="kv-card"><div class="kv-label">同步库数量</div><div class="kv-value"><?= (int)$stats['vaults'] ?></div></div>
       <div class="kv-card"><div class="kv-label">站点地址</div><div class="kv-value" style="font-size:13.5px;word-break:break-all;"><?= Security::e($siteUrl) ?></div></div>
-      <div class="kv-card"><div class="kv-label">OAuth Client ID</div><div class="kv-value" style="font-size:14px;">lan2fa-windows</div></div>
+      <div class="kv-card"><div class="kv-label">OAuth 客户端</div><div class="kv-value" id="statOAuthClients" style="font-size:13px;word-break:break-word;"><?= Security::e(implode(' / ', array_column($oauthClients, 'client_id')) ?: 'lan2fa-windows') ?></div></div>
+    </div>
+
+    <?php $pendingCount = (int)($upgradeStatus['pending'] ?? 0); ?>
+    <div class="install-card" id="adminUpgradeCard" style="margin-bottom:18px;<?= $pendingCount > 0 ? 'border-color:var(--status-warn);' : '' ?>">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+        <div>
+          <h2 class="section-heading" style="margin-bottom:4px;">系统与数据库更新</h2>
+          <p class="section-sub" style="margin-bottom:0;">
+            数据库：<code><?= Security::e((string)($upgradeStatus['db_name'] ?? '')) ?></code> ·
+            表前缀：<code><?= Security::e((string)($upgradeStatus['table_prefix'] ?? 'lan2fa_')) ?></code>
+          </p>
+        </div>
+        <span class="nav-status-pill <?= $pendingCount > 0 ? 'warn' : 'ok' ?>" id="upgradeSummaryPill">
+          <?= $pendingCount > 0 ? "待更新 ({$pendingCount} 项)" : '已是最新' ?>
+        </span>
+      </div>
+
+      <div id="upgradeAlert" class="inline-alert <?= $pendingCount > 0 ? 'alert-info' : '' ?>" <?= $pendingCount > 0 ? '' : 'hidden' ?> style="margin:12px 0;">
+        <?php if ($pendingCount > 0): ?>
+          检测到有 <?= $pendingCount ?> 项数据库结构或客户端配置尚未更新，请点击下方按钮执行更新（幂等操作，不会丢失现有数据）。
+        <?php endif; ?>
+      </div>
+
+      <div class="check-list" id="upgradeChecklist" style="margin-top:12px;">
+        <?php foreach (($upgradeStatus['items'] ?? []) as $item): ?>
+          <div class="check-row" data-upgrade-id="<?= Security::e((string)$item['id']) ?>">
+            <div class="check-label"><?= Security::e((string)$item['label']) ?></div>
+            <div class="check-status <?= !empty($item['done']) ? 'status-ok' : '' ?>" style="<?= !empty($item['done']) ? '' : 'color:var(--status-warn);' ?>">
+              <?= !empty($item['done']) ? '✓ 已完成' : '待更新' ?>
+            </div>
+          </div>
+        <?php endforeach; ?>
+      </div>
+
+      <div class="check-list" id="upgradeLogsList" hidden style="margin-top:12px;"></div>
+
+      <div class="wizard-footer" style="margin-top:12px;">
+        <span class="muted-note">可安全重复执行，自动跳过已完成项。</span>
+        <button type="button" class="btn <?= $pendingCount > 0 ? 'btn-primary' : '' ?>" id="btnRunUpgrade">
+          <?= $pendingCount > 0 ? '立即执行更新' : '重新检查并更新' ?>
+        </button>
+      </div>
     </div>
 
     <div class="install-card" style="margin-bottom:18px;">
@@ -77,6 +121,17 @@ $adminData = json_encode([
                 </label>
               </div>
               <span class="field-hint">关闭后将禁止创建及使用 API Key 访问同步接口。</span>
+            </div>
+            <div class="field">
+              <label>允许新用户注册</label>
+              <div style="display:flex;align-items:center;height:36px;">
+                <label class="fluent-switch">
+                  <input type="checkbox" id="registration_enabled" <?= $registrationEnabled ? 'checked' : '' ?>>
+                  <span class="switch-track"></span>
+                  <span class="switch-label" id="registrationSwitchLabel"><?= $registrationEnabled ? '开' : '关' ?></span>
+                </label>
+              </div>
+              <span class="field-hint">自部署私人站点建议关闭，关闭后仅允许已有账号登录。</span>
             </div>
           </div>
           <div class="field">

@@ -190,7 +190,10 @@ final class OAuthServerController
                 Response::json(['error' => 'invalid_grant', 'error_description' => 'User account unavailable'], 400);
             }
 
-            $finalDeviceId   = $deviceId !== '' ? $deviceId : (string)$row['device_id'];
+            // Bind token strictly to the device_id authorized during user consent (if present)
+            $authorizedDeviceId = trim((string)($row['device_id'] ?? ''));
+            $sanitizedReqDev = substr(preg_replace('/[^a-zA-Z0-9._:-]/', '', $deviceId) ?? '', 0, 128);
+            $finalDeviceId   = $authorizedDeviceId !== '' ? $authorizedDeviceId : $sanitizedReqDev;
             $finalDeviceName = (string)$row['device_name'] ?: 'Lan2FA Windows';
 
             $tokens = AuthService::issueOAuthTokens(
@@ -219,7 +222,7 @@ final class OAuthServerController
                 'has_vault'               => $meta['has_vault'],
                 'revision'                => $meta['revision'],
             ];
-            if ($meta['lock_mode'] === 'none' || $meta['other_devices_lock_mode'] === 'none') {
+            if ($meta['lock_mode'] === 'none') {
                 $resp['vault_key'] = VaultService::getOrCreateVaultKey((int)$user['id']);
             }
             Response::json($resp, 200);
@@ -286,13 +289,15 @@ final class OAuthServerController
                 Response::json(['error' => 'invalid_grant', 'error_description' => 'User inactive'], 401);
             }
 
-            // Rotate old refresh token
+            // Rotate old refresh token (keep originally bound device_id immutable)
             Database::execute(
                 "UPDATE {$tt} SET rotated_at = :now, revoked_at = :now2 WHERE id = :id",
                 ['now' => $now, 'now2' => $now, 'id' => (int)$row['id']]
             );
 
-            $finalDeviceId = $deviceId !== '' ? $deviceId : (string)$row['device_id'];
+            $boundDeviceId = trim((string)($row['device_id'] ?? ''));
+            $sanitizedReqDev = substr(preg_replace('/[^a-zA-Z0-9._:-]/', '', $deviceId) ?? '', 0, 128);
+            $finalDeviceId = $boundDeviceId !== '' ? $boundDeviceId : $sanitizedReqDev;
             $tokens = AuthService::issueOAuthTokens(
                 (int)$user['id'],
                 $clientId,
@@ -320,7 +325,7 @@ final class OAuthServerController
                 'has_vault'               => $meta['has_vault'],
                 'revision'                => $meta['revision'],
             ];
-            if ($meta['lock_mode'] === 'none' || $meta['other_devices_lock_mode'] === 'none') {
+            if ($meta['lock_mode'] === 'none') {
                 $resp['vault_key'] = VaultService::getOrCreateVaultKey((int)$user['id']);
             }
             Response::json($resp, 200);
@@ -371,6 +376,20 @@ final class OAuthServerController
             AuditLogger::log('oauth_invalid_redirect_uri', Session::userId(), ['client_id' => $clientId]);
             Response::errorPage(400, '回调地址被拒绝', 'redirect_uri 不在允许的白名单内，已拦截潜在的开放重定向风险。');
         }
+
+        // Enforce client allowed_scopes whitelist
+        $allowedScopes = array_values(array_filter(preg_split('/\s+/', trim((string)($client['allowed_scopes'] ?? 'vault:sync'))) ?: []));
+        $requestedScopes = array_values(array_unique(array_filter(preg_split('/\s+/', $scope) ?: [])));
+        if (empty($requestedScopes)) {
+            $requestedScopes = ['vault:sync'];
+        }
+        foreach ($requestedScopes as $rs) {
+            if (!in_array($rs, $allowedScopes, true)) {
+                AuditLogger::log('oauth_invalid_scope', Session::userId(), ['client_id' => $clientId]);
+                Response::errorPage(400, 'OAuth 权限范围无效', '请求的 scope 不在客户端允许的权限白名单内。');
+            }
+        }
+        $scope = implode(' ', $requestedScopes);
 
         return [
             'client'         => $client,

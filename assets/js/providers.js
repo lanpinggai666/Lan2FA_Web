@@ -659,10 +659,10 @@ export function matchProvider(issuer, account = '') {
 }
 
 export function getProviderIconUrl(iconType, iconValue, isDark = false) {
-  if (iconType === 'url' && iconValue && /^https?:\/\//i.test(iconValue)) {
+  if (iconType === 'url' && iconValue && /^https:\/\//i.test(iconValue)) {
     return iconValue;
   }
-  if (iconType === 'data' && iconValue && /^data:image\/(png|jpeg|webp|svg\+xml);base64,/i.test(iconValue)) {
+  if (iconType === 'data' && iconValue && /^data:image\/(png|jpeg|webp);base64,/i.test(iconValue)) {
     return iconValue;
   }
   const id = String(iconValue || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');

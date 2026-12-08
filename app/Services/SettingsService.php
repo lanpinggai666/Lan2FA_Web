@@ -97,6 +97,11 @@ final class SettingsService
         return self::get('api_key_enabled', '1') !== '0';
     }
 
+    public static function isRegistrationEnabled(): bool
+    {
+        return self::get('registration_enabled', '1') !== '0';
+    }
+
     public static function publicAuthConfig(): array
     {
         $googleEnabled = self::get('google_client_id') !== '' && self::get('google_client_secret') !== '';
@@ -104,12 +109,13 @@ final class SettingsService
         $smtpEnabled = self::get('smtp_host') !== '' && self::get('smtp_from_email') !== '';
 
         return [
-            'site_name'         => self::get('site_name', 'Lan2FA Cloud'),
-            'google_enabled'    => $googleEnabled,
-            'microsoft_enabled' => $msEnabled,
-            'email_otp_enabled' => $smtpEnabled,
-            'api_key_enabled'   => self::isApiKeyEnabled(),
-            'captcha'           => CaptchaVerifier::publicClientConfig(),
+            'site_name'            => self::get('site_name', 'Lan2FA Cloud'),
+            'google_enabled'       => $googleEnabled,
+            'microsoft_enabled'    => $msEnabled,
+            'email_otp_enabled'    => $smtpEnabled,
+            'api_key_enabled'      => self::isApiKeyEnabled(),
+            'registration_enabled' => self::isRegistrationEnabled(),
+            'captcha'              => CaptchaVerifier::publicClientConfig(),
         ];
     }
 }

@@ -44,7 +44,10 @@ final class WebController
         if ($uid !== null) {
             $user = AuthService::findUserById($uid);
             if ($user !== null) {
-                $deviceId = Request::deviceId();
+                $reqDev = Request::deviceId();
+                $deviceId = str_starts_with($reqDev, 'web-')
+                    ? $reqDev
+                    : ($reqDev !== '' ? 'web-' . substr($reqDev, 0, 124) : 'web-browser');
                 $vaultMeta = VaultService::getMetadata($uid, $deviceId);
                 $userData = [
                     'user_id'                 => (int)$user['id'],
@@ -62,7 +65,10 @@ final class WebController
                 ];
                 // Strict rule: ONLY include vault_key when lock_mode === 'none'
                 if ($vaultMeta['lock_mode'] === 'none') {
-                    $userData['vault_key'] = VaultService::getOrCreateVaultKey($uid);
+                    $vaultKey = VaultService::tryGetOrCreateVaultKey($uid);
+                    if ($vaultKey !== null) {
+                        $userData['vault_key'] = $vaultKey;
+                    }
                 }
             }
         }

@@ -190,6 +190,7 @@ export class CloudSyncEngine {
     mergeSourceVault = null,
     clearGuestAfter = false,
     deviceLockMode = 'none',
+    skipIdbCache = false,
   } = {}) {
     if (!this.isLoggedIn()) throw new Error('尚未登录');
     if (!password || password.length < 6) throw new Error('密码长度至少为 6 位');
@@ -221,13 +222,18 @@ export class CloudSyncEngine {
         deviceLockMode,
         lockMode: targetMode,
         newPassword: password,
+        skipIdbCache,
       });
       if (clearGuestAfter) clearGuestCookies();
       return { vault: pushed.vault, migrated: Boolean(clearGuestAfter) };
     }
 
     this.unlockedKey = keyDesc;
-    await saveCachedKey(this.keyScope(), keyDesc);
+    if (skipIdbCache) {
+      await clearCachedKey(this.keyScope());
+    } else {
+      await saveCachedKey(this.keyScope(), keyDesc);
+    }
 
     if (mergeSourceVault && ((mergeSourceVault.accounts?.length || 0) > 0 || (mergeSourceVault.tombstones?.length || 0) > 0)) {
       const merged = mergeVaults(mergeSourceVault, remoteVault);
@@ -235,6 +241,7 @@ export class CloudSyncEngine {
       const pushed = await this.pushVault(merged, {
         deviceLockMode,
         lockMode: targetMode,
+        skipIdbCache,
       });
       if (clearGuestAfter) clearGuestCookies();
       return { vault: pushed.vault, migrated: Boolean(clearGuestAfter) };
@@ -253,7 +260,7 @@ export class CloudSyncEngine {
     let merged = currentVault;
     if (this.isUnlocked()) {
       try {
-        const synced = await this.syncNow(currentVault, 'password');
+        const synced = await this.syncNow(currentVault, 'password', { skipIdbCache: true });
         merged = synced.vault;
       } catch {
         // continue with local
@@ -266,7 +273,9 @@ export class CloudSyncEngine {
       const pushed = await this.pushVault(merged, {
         deviceLockMode: 'password',
         lockMode: 'sync_password',
+        skipIdbCache: true,
       });
+      await clearCachedKey(this.keyScope());
       return { vault: pushed.vault, keptSyncPassword: true };
     }
 
@@ -274,7 +283,9 @@ export class CloudSyncEngine {
       deviceLockMode: 'password',
       lockMode: 'password',
       newPassword: newAppPassword,
+      skipIdbCache: true,
     });
+    await clearCachedKey(this.keyScope());
     return { vault: pushed.vault, keptSyncPassword: false };
   }
 
@@ -440,7 +451,7 @@ export class CloudSyncEngine {
   /**
    * Pulls latest remote vault, merges with local state, and pushes if local had newer edits.
    */
-  async syncNow(localVault, deviceLockMode = 'none') {
+  async syncNow(localVault, deviceLockMode = 'none', { skipIdbCache = false } = {}) {
     if (!this.isLoggedIn()) throw new Error('尚未登录');
     if (!this.isUnlocked()) throw new Error('NEED_UNLOCK');
 
@@ -461,6 +472,7 @@ export class CloudSyncEngine {
         const pushed = await this.pushVault(localVault, {
           deviceLockMode,
           lockMode: targetLockMode,
+          skipIdbCache,
         });
         return { vault: pushed.vault, changed: true };
       }
@@ -483,6 +495,7 @@ export class CloudSyncEngine {
         const pushed = await this.pushVault(merged, {
           deviceLockMode,
           lockMode: targetLockMode,
+          skipIdbCache,
         });
         return { vault: pushed.vault, changed: true };
       }

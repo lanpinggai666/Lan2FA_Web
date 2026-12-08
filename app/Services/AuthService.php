@@ -115,6 +115,10 @@ final class AuthService
             return $user;
         }
 
+        if (!SettingsService::isRegistrationEnabled()) {
+            throw new \RuntimeException('站点已关闭新用户注册，请联系管理员。');
+        }
+
         $name = $displayName !== '' ? Security::truncate($displayName, 120) : explode('@', $email)[0];
         Database::execute(
             "INSERT INTO {$t} (email, display_name, role, email_verified, is_active, last_login_at, created_at, updated_at)
@@ -126,8 +130,13 @@ final class AuthService
         return Database::fetchOne("SELECT * FROM {$t} WHERE id = :id", ['id' => $id]);
     }
 
-    public static function findOrCreateByOAuthIdentity(string $provider, string $sub, string $email, string $displayName): array
-    {
+    public static function findOrCreateByOAuthIdentity(
+        string $provider,
+        string $sub,
+        string $email,
+        string $displayName,
+        bool $emailVerified = true
+    ): array {
         $ti = Database::table('user_identities');
         $tu = Database::table('users');
         $now = time();
@@ -151,7 +160,20 @@ final class AuthService
             }
         }
 
-        // Link to existing user by verified email or create new user
+        // Security: NEVER silently auto-link an unbound OAuth identity to an existing account by email
+        // (prevents nOAuth / cross-provider account takeover, including admin takeover).
+        $existingUser = Database::fetchOne("SELECT id FROM {$tu} WHERE email = :email", ['email' => $email]);
+        if ($existingUser !== null) {
+            AuditLogger::log('oauth_autolink_blocked', (int)$existingUser['id'], ['provider' => $provider]);
+            throw new \RuntimeException('该邮箱已存在注册账号。为保障账号安全，请先使用原方式登录后，在「同步 → 账号与登录方式」中手动绑定该第三方账号。');
+        }
+
+        if (!$emailVerified) {
+            AuditLogger::log('oauth_unverified_email_blocked', null, ['provider' => $provider]);
+            throw new \RuntimeException('第三方账户未通过邮箱归属验证，无法自动注册。请先使用邮箱验证码注册并登录后手动绑定。');
+        }
+
+        // Register a brand-new user and bind this OAuth identity
         $user = self::findOrCreateByEmail($email, $displayName);
         Database::execute(
             "INSERT INTO {$ti} (user_id, provider, provider_sub, email, created_at)
@@ -174,43 +196,84 @@ final class AuthService
         RateLimiter::enforce('email_otp_send_ip', $ip, 15, 600);
         RateLimiter::enforce('email_otp_send_email', $email, 5, 600);
 
-        $table = Database::table('email_otps');
-        $now = time();
-
-        // 60-second cooldown per email
-        $recent = Database::fetchOne(
-            "SELECT created_at FROM {$table} WHERE email = :email ORDER BY id DESC LIMIT 1",
-            ['email' => $email]
-        );
-        if ($recent !== null && ($now - (int)$recent['created_at']) < self::EMAIL_COOLDOWN) {
-            $wait = self::EMAIL_COOLDOWN - ($now - (int)$recent['created_at']);
-            Response::json([
-                'error'       => 'cooldown',
-                'message'     => "发送过于频繁，请在 {$wait} 秒后再试。",
-                'retry_after' => $wait,
-            ], 429, ['Retry-After' => (string)$wait]);
+        if (!SettingsService::isRegistrationEnabled()) {
+            $tu = Database::table('users');
+            $exists = Database::fetchOne("SELECT id, is_active FROM {$tu} WHERE email = :email", ['email' => $email]);
+            if ($exists === null) {
+                Response::json(['error' => 'registration_disabled', 'message' => '站点已关闭新用户注册，仅限已有账号登录。'], 403);
+            }
+            if ((int)$exists['is_active'] !== 1) {
+                Response::json(['error' => 'account_disabled', 'message' => '该账号已被停用，请联系管理员。'], 403);
+            }
         }
 
-        $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
-        $codeHash = Security::sha256($email . '|' . $code);
+        $table = Database::table('email_otps');
+        $lockName = 'lan2fa_otp_send_' . substr(Security::sha256($email), 0, 32);
+        $locked = false;
+        $code = '';
 
-        // Invalidate previous unconsumed codes for this email
-        Database::execute(
-            "UPDATE {$table} SET consumed_at = :now WHERE email = :email AND consumed_at IS NULL",
-            ['now' => $now, 'email' => $email]
-        );
+        // Serialize per-email OTP creation to prevent concurrent cooldown bypass & email flooding
+        $lockRow = Database::fetchOne('SELECT GET_LOCK(:lk, 5) AS acquired', ['lk' => $lockName]);
+        $locked = (int)($lockRow['acquired'] ?? 0) === 1;
+        if (!$locked) {
+            Response::json(['error' => 'busy', 'message' => '请求处理中，请稍后重试。'], 429);
+        }
 
-        Database::execute(
-            "INSERT INTO {$table} (email, code_hash, attempts, expires_at, ip, created_at)
-             VALUES (:email, :hash, 0, :exp, :ip, :now)",
-            [
-                'email' => $email,
-                'hash'  => $codeHash,
-                'exp'   => $now + self::EMAIL_OTP_TTL,
-                'ip'    => $ip,
-                'now'   => $now,
-            ]
-        );
+        $cooldownWait = 0;
+        try {
+            $now = time();
+            $recent = Database::fetchOne(
+                "SELECT created_at FROM {$table} WHERE email = :email ORDER BY id DESC LIMIT 1",
+                ['email' => $email]
+            );
+            if ($recent !== null && ($now - (int)$recent['created_at']) < self::EMAIL_COOLDOWN) {
+                $cooldownWait = self::EMAIL_COOLDOWN - ($now - (int)$recent['created_at']);
+            } else {
+                $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+                $codeHash = Security::sha256($email . '|' . $code);
+
+                Database::beginTransaction();
+                try {
+                    // Invalidate previous unconsumed codes for this email
+                    Database::execute(
+                        "UPDATE {$table} SET consumed_at = :now WHERE email = :email AND consumed_at IS NULL",
+                        ['now' => $now, 'email' => $email]
+                    );
+
+                    Database::execute(
+                        "INSERT INTO {$table} (email, code_hash, attempts, expires_at, ip, created_at)
+                         VALUES (:email, :hash, 0, :exp, :ip, :now)",
+                        [
+                            'email' => $email,
+                            'hash'  => $codeHash,
+                            'exp'   => $now + self::EMAIL_OTP_TTL,
+                            'ip'    => $ip,
+                            'now'   => $now,
+                        ]
+                    );
+                    Database::commit();
+                } catch (\Throwable $e) {
+                    Database::rollBack();
+                    throw $e;
+                }
+            }
+        } finally {
+            if ($locked) {
+                try {
+                    Database::fetchOne('SELECT RELEASE_LOCK(:lk)', ['lk' => $lockName]);
+                } catch (\Throwable) {
+                    // ignore unlock failure
+                }
+            }
+        }
+
+        if ($cooldownWait > 0) {
+            Response::json([
+                'error'       => 'cooldown',
+                'message'     => "发送过于频繁，请在 {$cooldownWait} 秒后再试。",
+                'retry_after' => $cooldownWait,
+            ], 429, ['Retry-After' => (string)$cooldownWait]);
+        }
 
         Mailer::sendOtpEmail($email, $code);
         AuditLogger::log('email_otp_sent', null, ['email_hash' => substr(Security::sha256($email), 0, 16)]);
@@ -230,39 +293,65 @@ final class AuthService
         $table = Database::table('email_otps');
         $now = time();
 
-        $row = Database::fetchOne(
-            "SELECT * FROM {$table} WHERE email = :email AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
-            ['email' => $email]
-        );
-
-        if ($row === null || (int)$row['expires_at'] < $now) {
-            Response::json(['error' => 'expired_code', 'message' => '验证码已过期或不存在，请重新获取。'], 400);
-        }
-
-        if ((int)$row['attempts'] >= self::EMAIL_OTP_MAX_TRY) {
-            Database::execute("UPDATE {$table} SET consumed_at = :now WHERE id = :id", ['now' => $now, 'id' => (int)$row['id']]);
-            Response::json(['error' => 'too_many_attempts', 'message' => '尝试次数过多，请重新获取验证码。'], 429);
-        }
-
-        $expectedHash = (string)$row['code_hash'];
-        $actualHash   = Security::sha256($email . '|' . $code);
-
-        if (!hash_equals($expectedHash, $actualHash)) {
-            $newAttempts = (int)$row['attempts'] + 1;
-            $consume = $newAttempts >= self::EMAIL_OTP_MAX_TRY ? $now : null;
-            Database::execute(
-                "UPDATE {$table} SET attempts = :att, consumed_at = :cons WHERE id = :id",
-                ['att' => $newAttempts, 'cons' => $consume, 'id' => (int)$row['id']]
+        // Transactional row lock prevents TOCTOU race conditions from bypassing the 5-attempt limit
+        Database::beginTransaction();
+        try {
+            $row = Database::fetchOne(
+                "SELECT * FROM {$table} WHERE email = :email AND consumed_at IS NULL ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                ['email' => $email]
             );
-            $left = max(0, self::EMAIL_OTP_MAX_TRY - $newAttempts);
-            Response::json([
-                'error'   => 'invalid_code',
-                'message' => $left > 0 ? "验证码错误，还可尝试 {$left} 次。" : '验证码已失效，请重新获取。',
-            ], 400);
+
+            if ($row === null || (int)$row['expires_at'] < $now) {
+                Database::rollBack();
+                Response::json(['error' => 'expired_code', 'message' => '验证码已过期或不存在，请重新获取。'], 400);
+            }
+
+            if ((int)$row['attempts'] >= self::EMAIL_OTP_MAX_TRY) {
+                Database::execute(
+                    "UPDATE {$table} SET consumed_at = :now WHERE id = :id AND consumed_at IS NULL",
+                    ['now' => $now, 'id' => (int)$row['id']]
+                );
+                Database::commit();
+                Response::json(['error' => 'too_many_attempts', 'message' => '尝试次数过多，请重新获取验证码。'], 429);
+            }
+
+            $expectedHash = (string)$row['code_hash'];
+            $actualHash   = Security::sha256($email . '|' . $code);
+
+            if (!hash_equals($expectedHash, $actualHash)) {
+                $newAttempts = (int)$row['attempts'] + 1;
+                $consume = $newAttempts >= self::EMAIL_OTP_MAX_TRY ? $now : null;
+                Database::execute(
+                    "UPDATE {$table} SET attempts = attempts + 1, consumed_at = :cons WHERE id = :id AND consumed_at IS NULL",
+                    ['cons' => $consume, 'id' => (int)$row['id']]
+                );
+                Database::commit();
+                $left = max(0, self::EMAIL_OTP_MAX_TRY - $newAttempts);
+                Response::json([
+                    'error'   => 'invalid_code',
+                    'message' => $left > 0 ? "验证码错误，还可尝试 {$left} 次。" : '验证码已失效，请重新获取。',
+                ], 400);
+            }
+
+            $consumed = Database::execute(
+                "UPDATE {$table} SET consumed_at = :now WHERE id = :id AND consumed_at IS NULL",
+                ['now' => $now, 'id' => (int)$row['id']]
+            );
+            if ($consumed !== 1) {
+                Database::rollBack();
+                Response::json(['error' => 'expired_code', 'message' => '验证码已被使用，请重新获取。'], 400);
+            }
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
         }
 
-        Database::execute("UPDATE {$table} SET consumed_at = :now WHERE id = :id", ['now' => $now, 'id' => (int)$row['id']]);
-        $user = self::findOrCreateByEmail($email);
+        try {
+            $user = self::findOrCreateByEmail($email);
+        } catch (\RuntimeException $e) {
+            Response::json(['error' => 'auth_denied', 'message' => $e->getMessage()], 403);
+        }
         AuditLogger::log('email_otp_login', (int)$user['id']);
         return $user;
     }
@@ -273,13 +362,17 @@ final class AuthService
      * 2. X-API-Key: <api_key>
      * 3. Logged-in Web Session (with CSRF enforcement on mutating methods)
      */
-    public static function authenticateApiRequest(bool $allowSession = true, bool $requireCsrfForSessionWrite = true): array
-    {
+    public static function authenticateApiRequest(
+        bool $allowSession = true,
+        bool $requireCsrfForSessionWrite = true,
+        ?string $requiredScope = null
+    ): array {
         $now = time();
         $ip  = Request::ip();
         $bearer = Request::bearerToken();
 
         if ($bearer !== null) {
+            RateLimiter::enforce('bearer_auth_ip', $ip, 240, 60);
             $hash = Security::sha256($bearer);
             $tt = Database::table('oauth_tokens');
             $tu = Database::table('users');
@@ -293,19 +386,27 @@ final class AuthService
             if ($row === null || $row['revoked_at'] !== null || (int)$row['access_expires_at'] <= $now || (int)$row['is_active'] !== 1) {
                 Response::json(['error' => 'unauthorized', 'message' => 'Invalid or expired access token'], 401);
             }
+            if ($requiredScope !== null && $requiredScope !== '') {
+                $grantedScopes = preg_split('/\s+/', trim((string)($row['scope'] ?? ''))) ?: [];
+                if (!in_array($requiredScope, $grantedScopes, true)) {
+                    Response::json(['error' => 'insufficient_scope', 'message' => 'Token lacks required scope'], 403);
+                }
+            }
             Database::execute(
                 "UPDATE {$tt} SET last_used_at = :now, last_ip = :ip WHERE id = :id",
                 ['now' => $now, 'ip' => $ip, 'id' => (int)$row['id']]
             );
+            // Enforce token-bound device_id so a client cannot spoof another device's device_id
+            $boundDeviceId = trim((string)($row['device_id'] ?? ''));
             return [
-                'auth_type' => 'bearer',
-                'user_id'   => (int)$row['user_id'],
-                'email'     => (string)$row['email'],
+                'auth_type'    => 'bearer',
+                'user_id'      => (int)$row['user_id'],
+                'email'        => (string)$row['email'],
                 'display_name' => (string)$row['display_name'],
-                'role'      => (string)$row['role'],
-                'device_id' => Request::deviceId() ?: (string)$row['device_id'],
-                'token_id'  => (int)$row['id'],
-                'family_id' => (string)$row['family_id'],
+                'role'         => (string)$row['role'],
+                'device_id'    => $boundDeviceId !== '' ? $boundDeviceId : ('oauth-' . (int)$row['id']),
+                'token_id'     => (int)$row['id'],
+                'family_id'    => (string)$row['family_id'],
             ];
         }
 
@@ -338,7 +439,8 @@ final class AuthService
                 'email'        => (string)$row['email'],
                 'display_name' => (string)$row['display_name'],
                 'role'         => (string)$row['role'],
-                'device_id'    => Request::deviceId() ?: ('apikey-' . (int)$row['id']),
+                // Bind device_id strictly to this API key to prevent spoofing OAuth/Web devices
+                'device_id'    => 'apikey-' . (int)$row['id'],
                 'api_key_id'   => (int)$row['id'],
             ];
         }
@@ -351,13 +453,18 @@ final class AuthService
                 }
                 $user = self::findUserById($uid);
                 if ($user !== null) {
+                    $reqDev = Request::deviceId();
+                    // Namespace web session device IDs under web- so they cannot impersonate native OAuth devices
+                    $sessionDev = str_starts_with($reqDev, 'web-')
+                        ? $reqDev
+                        : ($reqDev !== '' ? 'web-' . substr($reqDev, 0, 124) : 'web-browser');
                     return [
                         'auth_type'    => 'session',
                         'user_id'      => (int)$user['id'],
                         'email'        => (string)$user['email'],
                         'display_name' => (string)$user['display_name'],
                         'role'         => (string)$user['role'],
-                        'device_id'    => Request::deviceId() ?: 'web-browser',
+                        'device_id'    => $sessionDev,
                     ];
                 }
             }

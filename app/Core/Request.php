@@ -19,27 +19,23 @@ final class Request
 
     public static function path(): string
     {
-        if (!empty($_GET['_route']) && is_string($_GET['_route'])) {
-            $path = $_GET['_route'];
-        } else {
-            $uri = $_SERVER['REQUEST_URI'] ?? '/';
-            $path = parse_url($uri, PHP_URL_PATH);
-            if (!is_string($path) || $path === '') {
-                return '/';
-            }
+        $uri = $_SERVER['REQUEST_URI'] ?? '/';
+        $path = parse_url($uri, PHP_URL_PATH);
+        if (!is_string($path) || $path === '') {
+            return '/';
+        }
 
-            // Strip subdirectory base path when deployed under a subpath
-            $scriptDir = str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '')));
-            if ($scriptDir !== '/' && $scriptDir !== '.' && str_starts_with($path, $scriptDir)) {
-                $path = substr($path, strlen($scriptDir)) ?: '/';
-            }
+        // Strip subdirectory base path when deployed under a subpath
+        $scriptDir = str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '')));
+        if ($scriptDir !== '/' && $scriptDir !== '.' && str_starts_with($path, $scriptDir)) {
+            $path = substr($path, strlen($scriptDir)) ?: '/';
+        }
 
-            // Strip leading /index.php (supports /index.php and /index.php/admin PATH_INFO)
-            if ($path === '/index.php') {
-                $path = '/';
-            } elseif (str_starts_with($path, '/index.php/')) {
-                $path = substr($path, strlen('/index.php'));
-            }
+        // Strip leading /index.php (supports /index.php and /index.php/admin PATH_INFO)
+        if ($path === '/index.php') {
+            $path = '/';
+        } elseif (str_starts_with($path, '/index.php/')) {
+            $path = substr($path, strlen('/index.php'));
         }
 
         $normalized = '/' . trim($path, '/');
@@ -146,27 +142,121 @@ final class Request
         if ((int)($_SERVER['SERVER_PORT'] ?? 0) === 443) {
             return true;
         }
-        $proto = strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
-        if ($proto === 'https') {
-            return true;
+        if (self::isFromTrustedProxy()) {
+            $proto = strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+            if ($proto === 'https') {
+                return true;
+            }
         }
         return false;
     }
 
     public static function ip(): string
     {
-        $trustProxy = (bool)Config::get('app.trust_proxy', false);
-        if ($trustProxy) {
-            foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR'] as $hdr) {
-                if (!empty($_SERVER[$hdr])) {
-                    $first = trim(explode(',', (string)$_SERVER[$hdr])[0]);
-                    if (filter_var($first, FILTER_VALIDATE_IP)) {
-                        return $first;
-                    }
+        $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+        $remoteValid = filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+
+        if (!self::isFromTrustedProxy()) {
+            return $remoteValid;
+        }
+
+        // If operator configured an explicit single proxy header (e.g. CF-Connecting-IP or X-Real-IP), trust ONLY that header
+        $configuredHdr = trim((string)Config::get('app.proxy_ip_header', ''));
+        if ($configuredHdr !== '') {
+            $serverKey = 'HTTP_' . strtoupper(str_replace('-', '_', $configuredHdr));
+            if (!empty($_SERVER[$serverKey])) {
+                $candidate = trim(explode(',', (string)$_SERVER[$serverKey])[0]);
+                if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+                    return $candidate;
                 }
             }
+            return $remoteValid;
         }
-        $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
-        return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+
+        // Default safe reverse-proxy mode: walk X-Forwarded-For right-to-left skipping trusted proxies
+        $trustedProxies = Config::get('app.trusted_proxies', []);
+        if (!is_array($trustedProxies)) {
+            $trustedProxies = [];
+        }
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $parts = array_reverse(array_map('trim', explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR'])));
+            foreach ($parts as $candidate) {
+                if (!filter_var($candidate, FILTER_VALIDATE_IP)) {
+                    continue;
+                }
+                if (!empty($trustedProxies) && self::ipInList($candidate, $trustedProxies)) {
+                    continue;
+                }
+                return $candidate;
+            }
+        }
+
+        if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
+            $candidate = trim((string)$_SERVER['HTTP_X_REAL_IP']);
+            if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+                return $candidate;
+            }
+        }
+
+        return $remoteValid;
+    }
+
+    public static function isFromTrustedProxy(): bool
+    {
+        if (!(bool)Config::get('app.trust_proxy', false)) {
+            return false;
+        }
+        $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+        if (!filter_var($remote, FILTER_VALIDATE_IP)) {
+            return false;
+        }
+        $trustedProxies = Config::get('app.trusted_proxies', []);
+        if (!is_array($trustedProxies) || empty($trustedProxies)) {
+            return true;
+        }
+        return self::ipInList($remote, $trustedProxies);
+    }
+
+    private static function ipInList(string $ip, array $cidrs): bool
+    {
+        foreach ($cidrs as $entry) {
+            if (is_string($entry) && $entry !== '' && self::ipMatchesCidr($ip, trim($entry))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function ipMatchesCidr(string $ip, string $cidr): bool
+    {
+        if (!str_contains($cidr, '/')) {
+            return $ip === $cidr;
+        }
+        [$subnet, $prefixStr] = explode('/', $cidr, 2);
+        if (!ctype_digit($prefixStr)) {
+            return false;
+        }
+        $ipBin = @inet_pton($ip);
+        $subBin = @inet_pton($subnet);
+        if ($ipBin === false || $subBin === false || strlen($ipBin) !== strlen($subBin)) {
+            return false;
+        }
+        $prefixLen = (int)$prefixStr;
+        $maxBits = strlen($ipBin) * 8;
+        if ($prefixLen < 0 || $prefixLen > $maxBits) {
+            return false;
+        }
+        $fullBytes = intdiv($prefixLen, 8);
+        $remBits = $prefixLen % 8;
+        if ($fullBytes > 0 && substr($ipBin, 0, $fullBytes) !== substr($subBin, 0, $fullBytes)) {
+            return false;
+        }
+        if ($remBits > 0) {
+            $mask = (0xFF << (8 - $remBits)) & 0xFF;
+            if ((ord($ipBin[$fullBytes]) & $mask) !== (ord($subBin[$fullBytes]) & $mask)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

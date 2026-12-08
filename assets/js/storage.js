@@ -1,5 +1,6 @@
 /**
- * Guest Cookie Chunked Storage (lan2fa_g_meta + lan2fa_g_0..N <= 3400B)
+ * Guest Local Storage (localStorage `lan2fa_guest_vault_v2` — never transmitted in HTTP Cookie headers,
+ * with automatic one-time migration & cleanup of legacy `lan2fa_g_*` cookies)
  * + Bidirectional LWW + Tombstone Merge Engine (100% aligned with Lan2FA Windows)
  * + Local UI Preferences
  */
@@ -11,10 +12,9 @@ import {
 } from './crypto-lanp.js';
 import { canonicalAlgorithm, generateUuidV4, normalizeBase32 } from './otp.js';
 
-const COOKIE_META = 'lan2fa_g_meta';
-const COOKIE_PREFIX = 'lan2fa_g_';
-const CHUNK_SIZE = 3400; // Strictly <= 3500 bytes to satisfy all browsers' 4KB cookie cap
-const MAX_COOKIE_AGE = 31536000; // 1 year
+const LEGACY_COOKIE_META = 'lan2fa_g_meta';
+const LEGACY_COOKIE_PREFIX = 'lan2fa_g_';
+const GUEST_STORAGE_KEY = 'lan2fa_guest_vault_v2';
 const TOMBSTONE_TTL_SEC = 90 * 86400; // 90 days
 const PREFS_KEY = 'lan2fa_ui_prefs_v1';
 const DEVICE_ID_KEY = 'lan2fa_device_id_v1';
@@ -80,7 +80,7 @@ export function saveUiPrefs(prefs) {
   localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
 }
 
-/* ==================== Guest Chunked Cookie Storage ==================== */
+/* ==================== Guest Local Storage (with Legacy Cookie Auto-Migration) ==================== */
 
 function parseCookies() {
   const map = new Map();
@@ -96,129 +96,206 @@ function parseCookies() {
   return map;
 }
 
-function setRawCookie(name, value, maxAge = MAX_COOKIE_AGE) {
-  const secure = location.protocol === 'https:' ? '; Secure' : '';
-  document.cookie = `${name}=${value}; Path=/; Max-Age=${maxAge}; SameSite=Lax${secure}`;
-}
-
-function deleteRawCookie(name) {
+function deleteLegacyCookie(name) {
   const secure = location.protocol === 'https:' ? '; Secure' : '';
   document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax${secure}`;
+  // Also clear without Secure flag in case legacy cookie was created prior to HTTPS upgrade
+  document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax`;
 }
 
-export function getGuestCookieMeta() {
+function purgeLegacyGuestCookiesOnly() {
   const map = parseCookies();
-  const raw = map.get(COOKIE_META);
-  if (!raw) return null;
+  for (const key of map.keys()) {
+    if (key === LEGACY_COOKIE_META || key.startsWith(LEGACY_COOKIE_PREFIX)) {
+      deleteLegacyCookie(key);
+    }
+  }
+}
+
+/**
+ * One-time transparent migration from legacy chunked cookies to localStorage,
+ * immediately deleting cookies so 2FA secrets are never sent in HTTP request headers.
+ */
+function migrateLegacyGuestCookiesIfNeeded() {
+  const map = parseCookies();
+  const rawMeta = map.get(LEGACY_COOKIE_META);
+  if (!rawMeta) return;
+
   try {
-    return JSON.parse(decodeURIComponent(raw));
+    if (!localStorage.getItem(GUEST_STORAGE_KEY)) {
+      const meta = JSON.parse(decodeURIComponent(rawMeta));
+      if (meta && Number(meta.chunks) > 0) {
+        let joined = '';
+        let complete = true;
+        for (let i = 0; i < Number(meta.chunks); i++) {
+          const part = map.get(`${LEGACY_COOKIE_PREFIX}${i}`);
+          if (part === undefined) {
+            complete = false;
+            break;
+          }
+          joined += part;
+        }
+        if (complete && joined) {
+          const b64 = joined.replace(/-/g, '+').replace(/_/g, '/');
+          const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+          const bytes = base64ToBytes(padded);
+          const record = meta.enc === 1
+            ? {
+                v: 2,
+                enc: 1,
+                cnt: Number(meta.cnt || 0),
+                bytes: bytes.length,
+                ts: Number(meta.ts || Math.floor(Date.now() / 1000)),
+                payload_b64: bytesToBase64(bytes),
+              }
+            : {
+                v: 2,
+                enc: 0,
+                cnt: Number(meta.cnt || 0),
+                bytes: bytes.length,
+                ts: Number(meta.ts || Math.floor(Date.now() / 1000)),
+                vault: JSON.parse(new TextDecoder().decode(bytes)),
+              };
+          localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(record));
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt legacy cookies and still purge them below
+  } finally {
+    purgeLegacyGuestCookiesOnly();
+  }
+}
+
+function readGuestStorageRecord() {
+  migrateLegacyGuestCookiesIfNeeded();
+  try {
+    const raw = localStorage.getItem(GUEST_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
   }
 }
 
+export function getGuestCookieMeta() {
+  const rec = readGuestStorageRecord();
+  if (!rec) return null;
+  return {
+    v: rec.v || 2,
+    enc: rec.enc === 1 ? 1 : 0,
+    chunks: 1,
+    cnt: Number(rec.cnt || 0),
+    bytes: Number(rec.bytes || 0),
+    ts: Number(rec.ts || 0),
+  };
+}
+
 export function hasGuestCookieData() {
-  const meta = getGuestCookieMeta();
-  return Boolean(meta && Number(meta.chunks) > 0);
+  const rec = readGuestStorageRecord();
+  if (!rec) return false;
+  if (rec.enc === 1) return Boolean(rec.payload_b64);
+  return Boolean(rec.vault && Array.isArray(rec.vault.accounts) && rec.vault.accounts.length > 0);
 }
 
 export function isGuestCookieEncrypted() {
-  const meta = getGuestCookieMeta();
-  return Boolean(meta && meta.enc === 1);
+  const rec = readGuestStorageRecord();
+  return Boolean(rec && rec.enc === 1 && rec.payload_b64);
 }
 
 export function clearGuestCookies() {
-  const map = parseCookies();
-  for (const key of map.keys()) {
-    if (key === COOKIE_META || key.startsWith(COOKIE_PREFIX)) {
-      deleteRawCookie(key);
-    }
+  try {
+    localStorage.removeItem(GUEST_STORAGE_KEY);
+  } catch {
+    // ignore
   }
+  purgeLegacyGuestCookiesOnly();
 }
 
 /**
- * Reads raw guest payload from chunked cookies.
+ * Reads guest payload from localStorage (never sent to server).
  * Returns { encrypted: boolean, vault?: object, lanpBytes?: Uint8Array, meta: object }
  */
 export function readGuestCookieRaw() {
-  const map = parseCookies();
-  const meta = getGuestCookieMeta();
-  if (!meta || !meta.chunks) {
+  const rec = readGuestStorageRecord();
+  if (!rec) {
     return { encrypted: false, vault: emptyVault(false), meta: null };
   }
+  const meta = {
+    v: rec.v || 2,
+    enc: rec.enc === 1 ? 1 : 0,
+    chunks: 1,
+    cnt: Number(rec.cnt || 0),
+    bytes: Number(rec.bytes || 0),
+    ts: Number(rec.ts || 0),
+  };
 
-  let joined = '';
-  for (let i = 0; i < meta.chunks; i++) {
-    const part = map.get(`${COOKIE_PREFIX}${i}`);
-    if (part === undefined) {
-      throw new Error('本地 Cookie 分片不完整，可能已被浏览器清理。');
+  if (rec.enc === 1) {
+    if (!rec.payload_b64) {
+      throw new Error('本地加密存储数据损坏。');
     }
-    joined += part;
+    return { encrypted: true, lanpBytes: base64ToBytes(rec.payload_b64), meta };
   }
 
-  // Convert URL-safe base64 back to standard base64
-  const b64 = joined.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  const bytes = base64ToBytes(padded);
-
-  if (meta.enc === 1) {
-    return { encrypted: true, lanpBytes: bytes, meta };
-  }
-
-  const text = new TextDecoder().decode(bytes);
-  const vault = JSON.parse(text);
+  const vault = rec.vault && typeof rec.vault === 'object' ? rec.vault : emptyVault(false);
   return { encrypted: false, vault, meta };
 }
 
 /**
- * Writes guest vault into chunked cookies (<= 3400 bytes per chunk).
+ * Writes guest vault purely into browser localStorage (never into HTTP Cookies).
  * If guestLockKeyOrPassword is provided, encrypts with .lanp v1 AES-256-GCM first!
  */
 export async function writeGuestCookieVault(vault, guestLockKeyOrPassword = null) {
-  let rawBytes;
   let encFlag = 0;
   let encryptMeta = null;
+  let record;
+  const now = Math.floor(Date.now() / 1000);
+  const cnt = Array.isArray(vault.accounts) ? vault.accounts.length : 0;
 
   if (guestLockKeyOrPassword) {
     const res = await encryptLanp({ ...vault, lockMode: 'password', lockEnabled: true }, guestLockKeyOrPassword);
-    rawBytes = res.bytes;
     encFlag = 1;
     encryptMeta = res;
+    const b64 = bytesToBase64(res.bytes);
+    record = {
+      v: 2,
+      enc: 1,
+      cnt,
+      bytes: b64.length,
+      ts: now,
+      payload_b64: b64,
+    };
   } else {
-    rawBytes = new TextEncoder().encode(JSON.stringify({ ...vault, lockMode: 'none', lockEnabled: false }));
+    const plainVault = { ...vault, lockMode: 'none', lockEnabled: false };
+    const serialized = JSON.stringify(plainVault);
     encFlag = 0;
+    record = {
+      v: 2,
+      enc: 0,
+      cnt,
+      bytes: serialized.length,
+      ts: now,
+      vault: plainVault,
+    };
   }
 
-  const b64url = bytesToBase64(rawBytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const totalChunks = Math.max(1, Math.ceil(b64url.length / CHUNK_SIZE));
-
-  // Browser safety guard: warn if cookies approach ~12 chunks (~40KB)
-  if (totalChunks > 14) {
-    throw new Error('COOKIE_QUOTA_EXCEEDED');
+  try {
+    localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(record));
+  } catch {
+    throw new Error('LOCAL_STORAGE_QUOTA_EXCEEDED');
   }
-
-  const oldMeta = getGuestCookieMeta();
-  const oldChunks = Number(oldMeta?.chunks || 0);
-
-  for (let i = 0; i < totalChunks; i++) {
-    const slice = b64url.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-    setRawCookie(`${COOKIE_PREFIX}${i}`, slice);
-  }
-  // Remove leftover old chunks if payload shrank
-  for (let i = totalChunks; i < oldChunks; i++) {
-    deleteRawCookie(`${COOKIE_PREFIX}${i}`);
-  }
+  // Ensure no legacy guest cookies remain
+  purgeLegacyGuestCookiesOnly();
 
   const metaObj = {
-    v: 1,
+    v: 2,
     enc: encFlag,
-    chunks: totalChunks,
-    cnt: Array.isArray(vault.accounts) ? vault.accounts.length : 0,
-    bytes: b64url.length,
-    ts: Math.floor(Date.now() / 1000),
+    chunks: 1,
+    cnt,
+    bytes: record.bytes,
+    ts: now,
   };
-  setRawCookie(COOKIE_META, encodeURIComponent(JSON.stringify(metaObj)));
-
   return { meta: metaObj, encryptMeta };
 }
 

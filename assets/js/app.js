@@ -4,6 +4,7 @@
  */
 import { apiRequest, CaptchaWidget, setCsrfToken } from './api.js';
 import {
+  base64ToBytes,
   clearCachedKey,
   decryptLanp,
   deriveAesKeyFromPbkdf2,
@@ -11,7 +12,6 @@ import {
   importPbkdf2Key,
   isLanpBinary,
   loadCachedKey,
-  saveCachedKey,
 } from './crypto-lanp.js';
 import { closeAllDropdowns, createFluentSelect } from './dropdown.js';
 import { iconSvg } from './icons.js';
@@ -196,6 +196,7 @@ async function persistVault({ forcePush = false } = {}) {
       const res = await syncEngine.pushVault(state.vault, {
         deviceLockMode: devMode,
         lockMode: syncEngine.lockMode,
+        skipIdbCache: Boolean(state.prefs.appLockEnabled),
       });
       state.vault = res.vault;
       updateChromeStatus();
@@ -214,7 +215,7 @@ async function persistVault({ forcePush = false } = {}) {
       updateChromeStatus();
       renderTopBanner();
     } catch (err) {
-      if (err.message === 'COOKIE_QUOTA_EXCEEDED') {
+      if (err.message === 'LOCAL_STORAGE_QUOTA_EXCEEDED' || err.message === 'COOKIE_QUOTA_EXCEEDED') {
         showToast('本地存储空间已满，请登录账号后同步保存', 'error');
       } else {
         showToast('本地保存失败：' + err.message, 'error');
@@ -448,16 +449,16 @@ function renderTopBanner() {
   if (!syncEngine.isLoggedIn()) {
     const meta = getGuestCookieMeta();
     const count = state.vault.accounts.length;
-    if (count > 20 || (meta && meta.bytes > 26000)) {
-      mount.appendChild(el('div', { class: 'banner-bar warn' },
+    if (count > 0 && meta && meta.enc === 0 && !state.prefs.appLockEnabled) {
+      mount.appendChild(el('div', { class: 'banner-bar info' },
         el('div', { class: 'banner-bar-text' },
-          el('span', { icon: 'warning' }),
-          el('span', { text: `本地已保存 ${count} 个账户，接近浏览器 Cookie 容量限制，建议登录后同步保存。` })
+          el('span', { icon: 'info' }),
+          el('span', { text: '当前为访客模式，建议开启「应用锁」加密本地数据或登录账号开启端到端加密云同步。' })
         ),
         el('button', {
           type: 'button',
           class: 'btn btn-primary',
-          text: '登录',
+          text: state.authConfig.registration_enabled === false ? '登录' : '登录 / 注册',
           onClick: () => openLoginModal(),
         })
       ));
@@ -1035,7 +1036,7 @@ function renderSyncView(mount) {
       el('button', {
         type: 'button',
         class: 'btn btn-primary',
-        text: '登录 / 注册',
+        text: state.authConfig.registration_enabled === false ? '登录' : '登录 / 注册',
         onClick: () => openLoginModal(),
       })
     ));
@@ -1061,7 +1062,9 @@ function renderSyncView(mount) {
       class: 'btn btn-primary',
       onClick: async () => {
         try {
-          const res = await syncEngine.syncNow(state.vault, currentDeviceLockMode());
+          const res = await syncEngine.syncNow(state.vault, currentDeviceLockMode(), {
+            skipIdbCache: Boolean(state.prefs.appLockEnabled),
+          });
           state.vault = res.vault;
           await recomputeAllCodes();
           updateChromeStatus();
@@ -1560,14 +1563,7 @@ function renderSettingsView(mount) {
       if (syncEngine.isLoggedIn()) {
         openDisableWebAppLockModal(revertSwitch);
       } else {
-        state.prefs.appLockEnabled = false;
-        saveUiPrefs(state.prefs);
-        state.guestKey = null;
-        await clearCachedKey(GUEST_KEY_SCOPE);
-        await writeGuestCookieVault(state.vault, null);
-        updateChromeStatus();
-        renderCurrentView();
-        showToast('已关闭应用锁', 'success');
+        openDisableGuestAppLockModal(revertSwitch);
       }
     }
   });
@@ -1800,8 +1796,14 @@ function openAccountModal(existingAcc) {
       inp.onchange = () => {
         const f = inp.files?.[0];
         if (!f) return;
+        if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type)) {
+          showToast('仅支持 PNG、JPEG、WebP 格式图标', 'error');
+          inp.value = '';
+          return;
+        }
         if (f.size > 60 * 1024) {
           showToast('图标文件需小于 60KB', 'error');
+          inp.value = '';
           return;
         }
         const reader = new FileReader();
@@ -2187,7 +2189,7 @@ function openLoginModal() {
       type: 'button',
       class: 'btn btn-primary',
       style: { width: '100%', height: '38px' },
-      text: '登录 / 注册',
+      text: auth.registration_enabled === false ? '登录' : '登录 / 注册',
       onClick: async (e) => {
         const btn = e.currentTarget;
         alertEl.hidden = true;
@@ -2254,7 +2256,7 @@ function openLoginModal() {
   if (!auth.email_otp_enabled) switchTab('pw');
 
   showModal({
-    title: '登录 / 注册',
+    title: auth.registration_enabled === false ? '登录' : '登录 / 注册',
     body: [
       alertEl,
       oauthStack.children.length > 0 ? oauthStack : null,
@@ -2275,6 +2277,7 @@ function openAccountPasswordModal(hasExisting) {
     : null;
   const newPw = el('input', { type: 'password', class: 'fluent-input', placeholder: '设置登录密码（至少 8 位）', autocomplete: 'new-password' });
   const confirmPw = el('input', { type: 'password', class: 'fluent-input', placeholder: '再次确认密码', autocomplete: 'new-password' });
+  const revokeCheck = hasExisting ? el('input', { type: 'checkbox' }) : null;
   const alertEl = el('div', { class: 'inline-alert alert-error', hidden: true });
 
   const bindLinks = [];
@@ -2290,6 +2293,10 @@ function openAccountPasswordModal(hasExisting) {
       curPw ? el('div', { class: 'form-field' }, el('label', { text: '当前密码' }), curPw) : null,
       el('div', { class: 'form-field' }, el('label', { text: hasExisting ? '新密码' : '账号密码' }), newPw),
       el('div', { class: 'form-field' }, el('label', { text: '确认密码' }), confirmPw),
+      revokeCheck ? el('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--text-secondary)', cursor: 'pointer' } },
+        revokeCheck,
+        el('span', { text: '同时吊销其他已授权客户端会话（需重新授权）' })
+      ) : null,
       ...bindLinks,
     ],
     footer: [
@@ -2311,6 +2318,7 @@ function openAccountPasswordModal(hasExisting) {
                 current_password: curPw ? curPw.value : '',
                 new_password: newPw.value,
                 confirm_password: confirmPw.value,
+                revoke_other_sessions: Boolean(revokeCheck?.checked),
               },
             });
             if (syncEngine.user) syncEngine.user.has_password = true;
@@ -2443,6 +2451,7 @@ function openSyncPasswordModal({ migratingGuest = false, guestVaultSnapshot = nu
               mergeSourceVault: mergeSource,
               clearGuestAfter: migratingGuest,
               deviceLockMode: currentDeviceLockMode(),
+              skipIdbCache: Boolean(state.prefs.appLockEnabled),
             });
             state.syncPasswordFails = 0;
             state.vault = res.vault;
@@ -2499,6 +2508,7 @@ function openGuestUpgradeToPasswordModal(guestEncBytes, remoteVault) {
               deviceLockMode: 'password',
               lockMode: 'password',
               newPassword: pw.value,
+              skipIdbCache: true,
             });
             clearGuestCookies();
             await clearCachedKey(GUEST_KEY_SCOPE);
@@ -2524,8 +2534,11 @@ function openGuestUpgradeToPasswordModal(guestEncBytes, remoteVault) {
 }
 
 function openWebAppPasswordModal({ isEdit = false, onCancel = null } = {}) {
-  const pw1 = el('input', { type: 'password', class: 'fluent-input', placeholder: '输入应用密码（至少 6 位）', autocomplete: 'new-password' });
-  const pw2 = el('input', { type: 'password', class: 'fluent-input', placeholder: '确认应用密码', autocomplete: 'new-password' });
+  const curPw = isEdit
+    ? el('input', { type: 'password', class: 'fluent-input', placeholder: `输入当前${syncEngine.passwordLabel()}`, autocomplete: 'current-password' })
+    : null;
+  const pw1 = el('input', { type: 'password', class: 'fluent-input', placeholder: '输入新应用密码（至少 6 位）', autocomplete: 'new-password' });
+  const pw2 = el('input', { type: 'password', class: 'fluent-input', placeholder: '确认新应用密码', autocomplete: 'new-password' });
   const alertEl = el('div', { class: 'inline-alert alert-error', hidden: true });
 
   showModal({
@@ -2533,7 +2546,8 @@ function openWebAppPasswordModal({ isEdit = false, onCancel = null } = {}) {
     onClose: onCancel,
     body: [
       alertEl,
-      el('div', { class: 'form-field' }, el('label', { text: '应用密码' }), pw1),
+      curPw ? el('div', { class: 'form-field' }, el('label', { text: `当前${syncEngine.passwordLabel()}` }), curPw) : null,
+      el('div', { class: 'form-field' }, el('label', { text: isEdit ? '新应用密码' : '应用密码' }), pw1),
       el('div', { class: 'form-field' }, el('label', { text: '确认密码' }), pw2),
     ],
     footer: [
@@ -2544,11 +2558,23 @@ function openWebAppPasswordModal({ isEdit = false, onCancel = null } = {}) {
         text: '确定',
         onClick: async (e) => {
           const btn = e.currentTarget;
+          alertEl.hidden = true;
+          if (curPw && !curPw.value) { alertEl.textContent = `请输入当前${syncEngine.passwordLabel()}`; alertEl.hidden = false; return; }
           if (pw1.value.length < 6) { alertEl.textContent = '密码长度至少为 6 位'; alertEl.hidden = false; return; }
           if (pw1.value !== pw2.value) { alertEl.textContent = '两次输入的密码不一致'; alertEl.hidden = false; return; }
           btn.disabled = true;
           btn.textContent = '保存中...';
           try {
+            if (curPw && syncEngine.lockMode !== 'none') {
+              const remote = await syncEngine.fetchRemoteVault();
+              if (remote.payload_b64 && Number(remote.revision || 0) > 0) {
+                try {
+                  await decryptLanp(base64ToBytes(remote.payload_b64), curPw.value);
+                } catch {
+                  throw new Error(`当前${syncEngine.passwordLabel()}不正确`);
+                }
+              }
+            }
             const res = await syncEngine.enableOrChangeAppPassword(pw1.value, state.vault);
             state.vault = res.vault;
             state.prefs.appLockEnabled = true;
@@ -2619,6 +2645,7 @@ function openChangeSyncPasswordModal() {
     openSyncPasswordModal();
     return;
   }
+  const curPw = el('input', { type: 'password', class: 'fluent-input', placeholder: '输入当前同步密码', autocomplete: 'current-password' });
   const pw1 = el('input', { type: 'password', class: 'fluent-input', placeholder: '输入新同步密码（至少 6 位）', autocomplete: 'new-password' });
   const pw2 = el('input', { type: 'password', class: 'fluent-input', placeholder: '确认新同步密码', autocomplete: 'new-password' });
   const alertEl = el('div', { class: 'inline-alert alert-error', hidden: true });
@@ -2627,6 +2654,7 @@ function openChangeSyncPasswordModal() {
     title: '修改同步密码',
     body: [
       alertEl,
+      el('div', { class: 'form-field' }, el('label', { text: '当前同步密码' }), curPw),
       el('div', { class: 'form-field' }, el('label', { text: '新同步密码' }), pw1),
       el('div', { class: 'form-field' }, el('label', { text: '确认密码' }), pw2),
     ],
@@ -2638,15 +2666,26 @@ function openChangeSyncPasswordModal() {
         text: '保存',
         onClick: async (e) => {
           const btn = e.currentTarget;
+          alertEl.hidden = true;
+          if (!curPw.value) { alertEl.textContent = '请输入当前同步密码'; alertEl.hidden = false; return; }
           if (pw1.value.length < 6) { alertEl.textContent = '密码长度至少为 6 位'; alertEl.hidden = false; return; }
           if (pw1.value !== pw2.value) { alertEl.textContent = '两次输入的密码不一致'; alertEl.hidden = false; return; }
           btn.disabled = true;
           btn.textContent = '保存中...';
           try {
+            const remote = await syncEngine.fetchRemoteVault();
+            if (remote.payload_b64 && Number(remote.revision || 0) > 0) {
+              try {
+                await decryptLanp(base64ToBytes(remote.payload_b64), curPw.value);
+              } catch {
+                throw new Error('当前同步密码不正确');
+              }
+            }
             await syncEngine.pushVault(state.vault, {
               deviceLockMode: currentDeviceLockMode(),
               lockMode: 'sync_password',
               newPassword: pw1.value,
+              skipIdbCache: Boolean(state.prefs.appLockEnabled),
             });
             closeModal();
             renderCurrentView();
@@ -2687,17 +2726,71 @@ function openOneTimeApiKeyModal(keyData) {
 
 /* ==================== Guest Local App Lock & Web Lock Screen ==================== */
 
+function openDisableGuestAppLockModal(onCancel) {
+  const pw = el('input', { type: 'password', class: 'fluent-input', placeholder: '输入当前应用密码', autocomplete: 'current-password' });
+  const alertEl = el('div', { class: 'inline-alert alert-error', hidden: true });
+
+  showModal({
+    title: '关闭应用锁',
+    onClose: onCancel,
+    body: [
+      el('p', { style: { margin: 0, color: 'var(--text-secondary)' }, text: '请输入当前应用密码以确认关闭应用锁。' }),
+      alertEl,
+      el('div', { class: 'form-field' }, el('label', { text: '应用密码' }), pw),
+    ],
+    footer: [
+      el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => { closeModal(); onCancel?.(); } }),
+      el('button', {
+        type: 'button',
+        class: 'btn btn-primary',
+        text: '确认关闭',
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          alertEl.hidden = true;
+          if (!pw.value) { alertEl.textContent = '请输入当前应用密码'; alertEl.hidden = false; return; }
+          btn.disabled = true;
+          btn.textContent = '验证中...';
+          try {
+            if (isGuestCookieEncrypted()) {
+              await decryptGuestCookieVault(pw.value);
+            }
+            state.prefs.appLockEnabled = false;
+            saveUiPrefs(state.prefs);
+            state.guestKey = null;
+            await clearCachedKey(GUEST_KEY_SCOPE);
+            await writeGuestCookieVault(state.vault, null);
+            closeModal();
+            updateChromeStatus();
+            renderCurrentView();
+            showToast('已关闭应用锁', 'success');
+          } catch {
+            alertEl.textContent = '应用密码不正确';
+            alertEl.hidden = false;
+            btn.disabled = false;
+            btn.textContent = '确认关闭';
+          }
+        },
+      }),
+    ],
+  });
+}
+
 function openGuestLockSetupModal(onCancel = null) {
-  const pw1 = el('input', { type: 'password', class: 'fluent-input', placeholder: '设置应用密码（至少 6 位）', autocomplete: 'new-password' });
+  const isEdit = Boolean(state.prefs.appLockEnabled && isGuestCookieEncrypted());
+  const curPw = isEdit
+    ? el('input', { type: 'password', class: 'fluent-input', placeholder: '输入当前应用密码', autocomplete: 'current-password' })
+    : null;
+  const pw1 = el('input', { type: 'password', class: 'fluent-input', placeholder: isEdit ? '输入新应用密码（至少 6 位）' : '设置应用密码（至少 6 位）', autocomplete: 'new-password' });
   const pw2 = el('input', { type: 'password', class: 'fluent-input', placeholder: '确认应用密码', autocomplete: 'new-password' });
   const alertEl = el('div', { class: 'inline-alert alert-error', hidden: true });
 
   showModal({
-    title: '设置应用密码',
+    title: isEdit ? '修改应用密码' : '设置应用密码',
     onClose: onCancel,
     body: [
       alertEl,
-      el('div', { class: 'form-field' }, el('label', { text: '应用密码' }), pw1),
+      curPw ? el('div', { class: 'form-field' }, el('label', { text: '当前应用密码' }), curPw) : null,
+      el('div', { class: 'form-field' }, el('label', { text: isEdit ? '新应用密码' : '应用密码' }), pw1),
       el('div', { class: 'form-field' }, el('label', { text: '确认密码' }), pw2),
     ],
     footer: [
@@ -2705,14 +2798,23 @@ function openGuestLockSetupModal(onCancel = null) {
       el('button', {
         type: 'button',
         class: 'btn btn-primary',
-        text: '启用',
+        text: isEdit ? '保存' : '启用',
         onClick: async (e) => {
           const btn = e.currentTarget;
+          alertEl.hidden = true;
+          if (curPw && !curPw.value) { alertEl.textContent = '请输入当前应用密码'; alertEl.hidden = false; return; }
           if (pw1.value.length < 6) { alertEl.textContent = '密码长度至少为 6 位'; alertEl.hidden = false; return; }
           if (pw1.value !== pw2.value) { alertEl.textContent = '两次输入的密码不一致'; alertEl.hidden = false; return; }
           btn.disabled = true;
           btn.textContent = '保存中...';
           try {
+            if (curPw) {
+              try {
+                await decryptGuestCookieVault(curPw.value);
+              } catch {
+                throw new Error('当前应用密码不正确');
+              }
+            }
             const salt = crypto.getRandomValues(new Uint8Array(16));
             const pbkdf2Key = await importPbkdf2Key(pw1.value);
             const aesKey = await deriveAesKeyFromPbkdf2(pbkdf2Key, salt);
@@ -2720,16 +2822,16 @@ function openGuestLockSetupModal(onCancel = null) {
             state.prefs.appLockEnabled = true;
             saveUiPrefs(state.prefs);
             await writeGuestCookieVault(state.vault, state.guestKey);
-            await saveCachedKey(GUEST_KEY_SCOPE, state.guestKey);
+            await clearCachedKey(GUEST_KEY_SCOPE);
             closeModal();
             updateChromeStatus();
             renderCurrentView();
-            showToast('应用锁已开启', 'success');
+            showToast(isEdit ? '应用密码已更新' : '应用锁已开启', 'success');
           } catch (err) {
             alertEl.textContent = err.message;
             alertEl.hidden = false;
             btn.disabled = false;
-            btn.textContent = '启用';
+            btn.textContent = isEdit ? '保存' : '启用';
           }
         },
       }),
@@ -2740,7 +2842,26 @@ function openGuestLockSetupModal(onCancel = null) {
 function engageAppLock() {
   state.appLocked = true;
   clearAllReveals(false);
+  closeModal();
+  closeFlyout();
   closeAllDropdowns();
+
+  // Security: purge decrypted vault, live codes, DOM cards, and cached keys so lock cannot be bypassed via DevTools/localStorage
+  state.vault = emptyVault(syncEngine.isLoggedIn() ? syncEngine.lockMode : 'none');
+  state.liveCodes.clear();
+  state.guestKey = null;
+  if (syncEngine.isLoggedIn()) {
+    syncEngine.lockLocalCache().catch(() => {});
+  } else {
+    state.guestLocked = true;
+    clearCachedKey(GUEST_KEY_SCOPE).catch(() => {});
+  }
+  const viewMount = document.getElementById('viewMount');
+  if (viewMount) viewMount.innerHTML = '';
+  const topBanner = document.getElementById('topBannerMount');
+  if (topBanner) topBanner.innerHTML = '';
+  updateChromeStatus();
+
   const overlay = document.getElementById('appLockOverlay');
   const desc = document.getElementById('lockScreenDesc');
   const alertEl = document.getElementById('lockScreenAlert');
@@ -2770,7 +2891,10 @@ async function handleUnlockAppScreen() {
 
   try {
     if (syncEngine.isLoggedIn()) {
-      const res = await syncEngine.unlockWithPassword(pw, { deviceLockMode: currentDeviceLockMode() });
+      const res = await syncEngine.unlockWithPassword(pw, {
+        deviceLockMode: currentDeviceLockMode(),
+        skipIdbCache: Boolean(state.prefs.appLockEnabled),
+      });
       state.vault = res.vault;
     } else {
       const { vault, keyInfo } = await decryptGuestCookieVault(pw);
@@ -2832,6 +2956,13 @@ async function initializeCloudSessionAfterLogin() {
     }
   }
 
+  // Security: if App Lock is enabled on a locked cloud vault (and no pending guest migration),
+  // lock immediately BEFORE decrypting or rendering any vault secrets to memory/DOM.
+  if (state.prefs.appLockEnabled && syncEngine.lockMode !== 'none' && !lockedGuestRawBytes && !guestVaultToMigrate) {
+    engageAppLock();
+    return;
+  }
+
   const silent = await syncEngine.trySilentUnlock();
 
   if (silent.status === 'unlocked') {
@@ -2845,6 +2976,7 @@ async function initializeCloudSessionAfterLogin() {
       const pushed = await syncEngine.pushVault(merged, {
         deviceLockMode: devMode,
         lockMode: syncEngine.lockMode,
+        skipIdbCache: Boolean(state.prefs.appLockEnabled),
       });
       clearGuestCookies();
       await clearCachedKey(GUEST_KEY_SCOPE);
@@ -2859,6 +2991,7 @@ async function initializeCloudSessionAfterLogin() {
       saveUiPrefs(state.prefs);
     } else if (state.prefs.appLockEnabled && syncEngine.lockMode !== 'none') {
       engageAppLock();
+      return;
     }
   } else {
     // Cloud requires 'password' or 'sync_password'
@@ -2869,10 +3002,12 @@ async function initializeCloudSessionAfterLogin() {
     });
   }
 
-  await recomputeAllCodes();
-  updateChromeStatus();
-  renderCurrentView();
-  maybePromptPostRegisterPassword();
+  if (!state.appLocked) {
+    await recomputeAllCodes();
+    updateChromeStatus();
+    renderCurrentView();
+    maybePromptPostRegisterPassword();
+  }
 }
 
 async function boot() {
@@ -2964,6 +3099,7 @@ async function boot() {
         saveUiPrefs(state.prefs);
         state.guestLocked = true;
         engageAppLock();
+        return;
       } else {
         const raw = readGuestCookieRaw();
         state.vault = raw.vault || emptyVault('none');
@@ -2973,9 +3109,11 @@ async function boot() {
       state.vault = emptyVault('none');
     }
 
-    await recomputeAllCodes();
-    updateChromeStatus();
-    renderCurrentView();
+    if (!state.appLocked) {
+      await recomputeAllCodes();
+      updateChromeStatus();
+      renderCurrentView();
+    }
   }
 }
 

@@ -31,7 +31,11 @@ INSERT IGNORE INTO `lan2fa_settings` (`setting_key`, `setting_value`, `is_encryp
 DELETE FROM `lan2fa_settings`
   WHERE `setting_key` LIKE '\_auto\_key\_u:%' OR `setting_key` LIKE '\_lock\_mode\_u:%';
 
--- 5. 注册 Lan2FA Android 客户端 OAuth Client ID（支持回环回调与 lan2fa:// 自定义协议回调）
+-- 5. 注册 Lan2FA Android 与浏览器扩展 OAuth Client ID
 INSERT INTO `lan2fa_oauth_clients` (`client_id`, `name`, `redirect_uris`, `allow_loopback`, `allowed_scopes`, `is_active`, `created_at`)
   VALUES ('lan2fa-android', 'Lan2FA Android 客户端', '["lan2fa://oauth/callback","lan2fa://callback"]', 1, 'vault:sync', 1, UNIX_TIMESTAMP())
+  ON DUPLICATE KEY UPDATE `redirect_uris` = VALUES(`redirect_uris`), `allow_loopback` = 1, `is_active` = 1;
+
+INSERT INTO `lan2fa_oauth_clients` (`client_id`, `name`, `redirect_uris`, `allow_loopback`, `allowed_scopes`, `is_active`, `created_at`)
+  VALUES ('lan2fa-extension', 'Lan2FA 浏览器扩展', '["https://*.chromiumapp.org/*","https://*.extensions.allizom.org/*","chrome-extension://*/*","moz-extension://*/*"]', 1, 'vault:sync', 1, UNIX_TIMESTAMP())
   ON DUPLICATE KEY UPDATE `redirect_uris` = VALUES(`redirect_uris`), `allow_loopback` = 1, `is_active` = 1;

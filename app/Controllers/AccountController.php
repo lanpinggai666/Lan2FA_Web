@@ -5,6 +5,7 @@ namespace Lan2FA\Controllers;
 
 use Lan2FA\Core\AuditLogger;
 use Lan2FA\Core\Database;
+use Lan2FA\Core\RateLimiter;
 use Lan2FA\Core\Request;
 use Lan2FA\Core\Response;
 use Lan2FA\Core\Security;
@@ -159,11 +160,15 @@ final class AccountController
     {
         Session::requireCsrf(true);
         $user = AuthService::requireWebSession(true);
+        RateLimiter::enforce('account_pw_change_ip', Request::ip(), 20, 600);
+        RateLimiter::enforce('account_pw_change_user', (string)$user['id'], 10, 600);
+
         $body = Request::input();
 
         $currentPw = (string)($body['current_password'] ?? '');
         $newPw     = (string)($body['new_password'] ?? '');
         $confirmPw = (string)($body['confirm_password'] ?? '');
+        $revokeOtherSessions = !empty($body['revoke_other_sessions']);
 
         if (strlen($newPw) < 8) {
             Response::json(['error' => 'weak_password', 'message' => '账号密码长度至少为 8 位。'], 400);
@@ -175,21 +180,36 @@ final class AccountController
         $hasExisting = !empty($user['password_hash']);
         if ($hasExisting) {
             if ($currentPw === '' || !Security::verifyPassword($currentPw, (string)$user['password_hash'])) {
+                AuditLogger::log('account_password_change_failed', (int)$user['id']);
                 Response::json(['error' => 'invalid_current_password', 'message' => '当前账号密码不正确。'], 400);
             }
         }
 
         $hash = Security::hashPassword($newPw);
         $tu = Database::table('users');
+        $now = time();
         Database::execute(
             "UPDATE {$tu} SET password_hash = :hash, updated_at = :now WHERE id = :id",
-            ['hash' => $hash, 'now' => time(), 'id' => (int)$user['id']]
+            ['hash' => $hash, 'now' => $now, 'id' => (int)$user['id']]
         );
 
-        AuditLogger::log($hasExisting ? 'account_password_changed' : 'account_password_set', (int)$user['id']);
+        if ($revokeOtherSessions) {
+            $tt = Database::table('oauth_tokens');
+            Database::execute(
+                "UPDATE {$tt} SET revoked_at = :now WHERE user_id = :uid AND revoked_at IS NULL",
+                ['now' => $now, 'uid' => (int)$user['id']]
+            );
+        }
+
+        // Rotate session ID and CSRF token after credential update
+        Session::loginUser((int)$user['id'], (string)$user['role']);
+        AuditLogger::log($hasExisting ? 'account_password_changed' : 'account_password_set', (int)$user['id'], [
+            'revoked_other_sessions' => $revokeOtherSessions ? 1 : 0,
+        ]);
         Response::json([
             'ok'           => true,
             'has_password' => true,
+            'csrf_token'   => Session::csrfToken(),
             'message'      => $hasExisting ? '账号密码已更新。' : '账号密码设置成功。',
         ]);
     }

@@ -32,6 +32,48 @@ final class Security
         return password_verify($password, $hash);
     }
 
+    /**
+     * Constant-cost dummy password verification to mitigate user-existence timing side channels.
+     */
+    public static function verifyDummyPassword(string $password): void
+    {
+        // Precomputed valid hash matching hashPassword() parameters so timing aligns with real checks
+        $dummyHash = defined('PASSWORD_ARGON2ID')
+            ? '$argon2id$v=19$m=65536,t=3,p=1$YWFhYWFhYWFhYWFhYWFhYQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+            : '$2y$12$aaaaaaaaaaaaaaaaaaaaaOaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        @password_verify($password, $dummyHash);
+    }
+
+    /**
+     * Validates that an IP address is a globally routable public IP (not private, loopback, or reserved).
+     */
+    public static function isPublicIp(string $ip): bool
+    {
+        return filter_var(
+            $ip,
+            FILTER_VALIDATE_IP,
+            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+        ) !== false;
+    }
+
+    /**
+     * Strictly allows same-origin relative URLs and blocks protocol-relative, backslash, and control-char redirects.
+     */
+    public static function sanitizeReturnTo(string $returnTo): string
+    {
+        if (
+            $returnTo === ''
+            || strlen($returnTo) > 1024
+            || !str_starts_with($returnTo, '/')
+            || str_starts_with($returnTo, '//')
+            || str_contains($returnTo, '\\')
+            || preg_match('/[\x00-\x20\x7f]/', $returnTo) === 1
+        ) {
+            return '/';
+        }
+        return $returnTo;
+    }
+
     public static function sha256(string $raw): string
     {
         return hash('sha256', $raw);
@@ -164,6 +206,28 @@ final class Security
             if (!is_string($allowed) || $allowed === '') {
                 continue;
             }
+            // Strict browser extension OAuth redirect patterns (only when explicitly registered on the client)
+            if ($allowed === 'https://*.chromiumapp.org/*'
+                && preg_match('#^https://[a-p]{32}\.chromiumapp\.org(/[^\s\#]*)?$#', $redirectUri)
+            ) {
+                return true;
+            }
+            if ($allowed === 'https://*.extensions.allizom.org/*'
+                && preg_match('#^https://[a-f0-9]{40}\.extensions\.allizom\.org(/[^\s\#]*)?$#', $redirectUri)
+            ) {
+                return true;
+            }
+            if ($allowed === 'chrome-extension://*/*'
+                && preg_match('#^chrome-extension://[a-p]{32}/[^\s\#]*$#', $redirectUri)
+            ) {
+                return true;
+            }
+            if ($allowed === 'moz-extension://*/*'
+                && preg_match('#^moz-extension://[a-f0-9-]{36}/[^\s\#]*$#', $redirectUri)
+            ) {
+                return true;
+            }
+
             $isAllowedScheme = str_starts_with($allowed, 'https://')
                 || (preg_match('/^[a-z][a-z0-9+.-]*:\/\//i', $allowed) && !preg_match('/^(http|javascript|data|file|vbscript):/i', $allowed));
             if ($isAllowedScheme && hash_equals($allowed, $redirectUri)) {
