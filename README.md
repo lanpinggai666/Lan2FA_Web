@@ -5,7 +5,7 @@
 # Lan2FA_Web
 
 
-  一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Web三端同步，支持自部署同步服务。
+  一种多端储存，加密，同步2FA（MFA）密钥的解决方案。支持Windows，Android，Browser多端同步，支持自部署同步服务。
   
 
 [![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-A42E2B?logo=gnu&logoColor=white)](LICENSE)
@@ -25,6 +25,7 @@
 ## 相关项目
 - [Lan2FA](https://github.com/lanpinggai666/Lan2FA)
 - [Lan2FA_Android](https://github.com/lanpinggai666/Lan2FA_Android)
+- [Lan2FA_Extension](https://github.com/lanpinggai666/Lan2FA_Extension)
 ---
 
 ## 特性/Features
