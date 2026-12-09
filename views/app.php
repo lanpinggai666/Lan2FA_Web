@@ -156,6 +156,9 @@ $isAdmin = (($bootstrap['user']['role'] ?? '') === 'admin');
       </div>
       <div id="lockScreenCaptcha" class="captcha-box" hidden></div>
       <button type="button" class="btn btn-primary" id="btnUnlockApp" style="width:100%;height:38px;">解锁</button>
+      <div>
+        <a class="forget-link" href="/forget?focus=sync">忘记密码 / 重置全平台应用锁？</a>
+      </div>
     </div>
   </div>
 

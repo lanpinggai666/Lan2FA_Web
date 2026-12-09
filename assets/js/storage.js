@@ -64,6 +64,7 @@ export function loadUiPrefs() {
     copyNoSpace: true,
     autoSync: true,
     appLockEnabled: false,
+    appLockSetAt: 0,
     autoLockMinutes: 0, // 0 = startup only
     sidebarCollapsed: false,
   };

@@ -278,40 +278,7 @@ final class VaultService
             Response::json(['error' => 'payload_too_large', 'message' => 'Vault exceeds 4MB limit'], 413);
         }
 
-        $bytes = base64_decode($payloadB64, true);
-        if ($bytes === false) {
-            Response::json(['error' => 'invalid_base64', 'message' => 'payload_b64 is not valid Base64'], 400);
-        }
-
-        $len = strlen($bytes);
-        if ($len < self::LANP_HEADER_LEN || $len > self::MAX_VAULT_BYTES) {
-            Response::json(['error' => 'invalid_size', 'message' => 'Vault binary size out of bounds (60B - 4MB)'], 400);
-        }
-
-        if (!hash_equals(self::LANP_MAGIC_V1, substr($bytes, 0, 8))) {
-            Response::json(['error' => 'invalid_format', 'message' => 'Invalid .lanp v1 magic header'], 400);
-        }
-
-        $iterArr = unpack('V', substr($bytes, 8, 4));
-        $cipherLenArr = unpack('V', substr($bytes, 56, 4));
-        $iterations = (int)($iterArr[1] ?? 0);
-        $cipherLen  = (int)($cipherLenArr[1] ?? 0);
-
-        if ($iterations < 100000 || $iterations > 5000000) {
-            Response::json(['error' => 'invalid_kdf', 'message' => 'PBKDF2 iterations out of secure bounds'], 400);
-        }
-        if (self::LANP_HEADER_LEN + $cipherLen !== $len) {
-            Response::json(['error' => 'corrupted_header', 'message' => '.lanp ciphertext length header mismatch'], 400);
-        }
-
-        $expectedChecksum = strtolower(trim($checksumSha256));
-        if (!preg_match('/^[0-9a-f]{64}$/', $expectedChecksum)) {
-            Response::json(['error' => 'invalid_checksum', 'message' => 'checksum_sha256 must be 64-char hex'], 400);
-        }
-        $actualChecksum = hash('sha256', $bytes);
-        if (!hash_equals($expectedChecksum, $actualChecksum)) {
-            Response::json(['error' => 'checksum_mismatch', 'message' => 'Vault SHA-256 checksum mismatch'], 400);
-        }
+        ['bytes' => $bytes, 'length' => $len, 'checksum' => $actualChecksum] = self::validateLanpPayload($payloadB64, $checksumSha256);
 
         // Validate device_lock_mode & lock_mode strictly (with legacy lock_enabled fallback only if both omitted)
         if ($deviceLockModeInput !== null && $deviceLockModeInput !== '') {
@@ -478,5 +445,169 @@ final class VaultService
             Database::rollBack();
             throw $e;
         }
+    }
+
+    /**
+     * Validates a Base64-encoded .lanp v1 binary payload and SHA-256 checksum.
+     * @return array{bytes: string, length: int, checksum: string}
+     */
+    public static function validateLanpPayload(string $payloadB64, string $checksumSha256): array
+    {
+        $bytes = base64_decode($payloadB64, true);
+        if ($bytes === false) {
+            Response::json(['error' => 'invalid_base64', 'message' => 'payload_b64 is not valid Base64'], 400);
+        }
+
+        $len = strlen($bytes);
+        if ($len < self::LANP_HEADER_LEN || $len > self::MAX_VAULT_BYTES) {
+            Response::json(['error' => 'invalid_size', 'message' => 'Vault binary size out of bounds (60B - 4MB)'], 400);
+        }
+
+        if (!hash_equals(self::LANP_MAGIC_V1, substr($bytes, 0, 8))) {
+            Response::json(['error' => 'invalid_format', 'message' => 'Invalid .lanp v1 magic header'], 400);
+        }
+
+        $iterArr = unpack('V', substr($bytes, 8, 4));
+        $cipherLenArr = unpack('V', substr($bytes, 56, 4));
+        $iterations = (int)($iterArr[1] ?? 0);
+        $cipherLen  = (int)($cipherLenArr[1] ?? 0);
+
+        if ($iterations < 100000 || $iterations > 5000000) {
+            Response::json(['error' => 'invalid_kdf', 'message' => 'PBKDF2 iterations out of secure bounds'], 400);
+        }
+        if (self::LANP_HEADER_LEN + $cipherLen !== $len) {
+            Response::json(['error' => 'corrupted_header', 'message' => '.lanp ciphertext length header mismatch'], 400);
+        }
+
+        $expectedChecksum = strtolower(trim($checksumSha256));
+        if (!preg_match('/^[0-9a-f]{64}$/', $expectedChecksum)) {
+            Response::json(['error' => 'invalid_checksum', 'message' => 'checksum_sha256 must be 64-char hex'], 400);
+        }
+        $actualChecksum = hash('sha256', $bytes);
+        if (!hash_equals($expectedChecksum, $actualChecksum)) {
+            Response::json(['error' => 'checksum_mismatch', 'message' => 'Vault SHA-256 checksum mismatch'], 400);
+        }
+
+        return [
+            'bytes'    => $bytes,
+            'length'   => $len,
+            'checksum' => $actualChecksum,
+        ];
+    }
+
+    public static function lastLockResetAt(int $userId): int
+    {
+        $ta = Database::table('audit_logs');
+        $row = Database::fetchOne(
+            "SELECT MAX(created_at) AS ts FROM {$ta} WHERE user_id = :uid AND action = 'vault_lock_reset_all'",
+            ['uid' => $userId]
+        );
+        return (int)($row['ts'] ?? 0);
+    }
+
+    /**
+     * Resets sync/app lock to 'none' across all devices/platforms for the user,
+     * storing the rotated 256-bit vault_key and updated .lanp v1 ciphertext atomically.
+     */
+    public static function resetLockAcrossAllDevices(
+        int $userId,
+        string $payloadB64,
+        string $checksumSha256,
+        string $newVaultKey,
+        string $deviceId = 'web-forget'
+    ): array {
+        ['bytes' => $bytes, 'length' => $len, 'checksum' => $actualChecksum] = self::validateLanpPayload($payloadB64, $checksumSha256);
+
+        $tv = Database::table('vaults');
+        $td = Database::table('device_sync_states');
+        $tu = Database::table('users');
+        $now = time();
+        $safeDevice = substr(trim($deviceId) !== '' ? trim($deviceId) : 'web-forget', 0, 128);
+        $wrappedKey = Security::wrapUserVaultKey($userId, $newVaultKey);
+
+        Database::beginTransaction();
+        try {
+            $existing = Database::fetchOne(
+                "SELECT revision FROM {$tv} WHERE user_id = :uid FOR UPDATE",
+                ['uid' => $userId]
+            );
+
+            try {
+                Database::execute(
+                    "UPDATE {$td} SET device_lock_mode = 'none', updated_at = :now WHERE user_id = :uid",
+                    ['now' => $now, 'uid' => $userId]
+                );
+                if ($safeDevice !== '') {
+                    self::upsertDeviceLockMode($userId, $safeDevice, 'none', $now);
+                }
+            } catch (\PDOException $e) {
+                if (!in_array((string)$e->getCode(), ['42S02', '42S22'], true)) {
+                    throw $e;
+                }
+            }
+
+            Database::execute(
+                "UPDATE {$tu} SET wrapped_vault_key = :wvk, updated_at = :now WHERE id = :uid",
+                ['wvk' => $wrappedKey, 'now' => $now, 'uid' => $userId]
+            );
+
+            if ($existing === null) {
+                $newRev = 1;
+                Database::execute(
+                    "INSERT INTO {$tv}
+                     (user_id, revision, lock_mode, lock_required, checksum_sha256, payload_blob, updated_by_device, updated_at, created_at)
+                     VALUES (:uid, :rev, 'none', 0, :sum, :blob, :dev, :now, :cnow)",
+                    [
+                        'uid'  => $userId,
+                        'rev'  => $newRev,
+                        'sum'  => $actualChecksum,
+                        'blob' => $bytes,
+                        'dev'  => $safeDevice,
+                        'now'  => $now,
+                        'cnow' => $now,
+                    ]
+                );
+            } else {
+                $newRev = (int)$existing['revision'] + 1;
+                Database::execute(
+                    "UPDATE {$tv}
+                     SET revision = :rev,
+                         lock_mode = 'none',
+                         lock_required = 0,
+                         checksum_sha256 = :sum,
+                         payload_blob = :blob,
+                         updated_by_device = :dev,
+                         updated_at = :now
+                     WHERE user_id = :uid",
+                    [
+                        'rev'  => $newRev,
+                        'sum'  => $actualChecksum,
+                        'blob' => $bytes,
+                        'dev'  => $safeDevice,
+                        'now'  => $now,
+                        'uid'  => $userId,
+                    ]
+                );
+            }
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        AuditLogger::log('vault_lock_reset_all', $userId, [
+            'revision' => $newRev,
+            'bytes'    => $len,
+        ], $safeDevice);
+
+        return [
+            'revision'                => $newRev,
+            'updated_at'              => $now,
+            'lock_mode'               => 'none',
+            'other_devices_lock_mode' => 'none',
+            'lock_required'           => false,
+            'lock_reset_at'           => $now,
+        ];
     }
 }

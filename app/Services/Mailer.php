@@ -49,6 +49,23 @@ HTML;
         self::send($toEmail, $subject, $html);
     }
 
+    public static function sendResetOtpEmail(string $toEmail, string $otpCode): void
+    {
+        $siteName = (string)Config::get('site.name', 'Lan2FA Cloud');
+        $safeSite = htmlspecialchars($siteName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $safeCode = htmlspecialchars($otpCode, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $subject = "[{$siteName}] 安全重置验证码：{$otpCode}";
+        $html = '<!DOCTYPE html><html lang="zh-CN"><body style="font-family:Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;background:#f3f3f3;padding:24px;color:#1f1f1f;">'
+            . '<div style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:12px;border:1px solid #e5e7eb;padding:28px;">'
+            . '<h2 style="margin:0 0 12px;font-size:20px;color:#111827;">' . $safeSite . '</h2>'
+            . '<p style="margin:0 0 16px;font-size:14px;color:#4b5563;">您正在申请重置账号登录密码或全平台应用锁，本次安全验证码为（5 分钟内有效）：</p>'
+            . '<div style="font-size:32px;font-weight:700;letter-spacing:6px;padding:16px;text-align:center;background:#fef2f2;border-radius:8px;color:#b91c1c;margin:0 0 16px;">' . $safeCode . '</div>'
+            . '<p style="margin:0;font-size:12px;color:#6b7280;">请勿将此验证码告知他人。如果这不是您的操作，请忽略此邮件并检查账号安全。</p>'
+            . '</div></body></html>';
+
+        self::send($toEmail, $subject, $html);
+    }
+
     public static function send(string $toEmail, string $subject, string $htmlBody, ?array $overrideConfig = null): void
     {
         $host = trim((string)($overrideConfig['smtp_host'] ?? SettingsService::get('smtp_host')));

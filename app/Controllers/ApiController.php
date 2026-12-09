@@ -42,6 +42,7 @@ final class ApiController
         $meta = VaultService::getMetadata($auth['user_id'], $deviceId);
         $requestVaultKey = Request::query('request_vault_key') === '1';
 
+        $lockResetAt = VaultService::lastLockResetAt((int)$auth['user_id']);
         $resp = [
             'user_id'                 => $auth['user_id'],
             'email'                   => $auth['email'],
@@ -52,6 +53,7 @@ final class ApiController
             'has_vault'               => $meta['has_vault'],
             'revision'                => $meta['revision'],
             'updated_at'              => $meta['updated_at'],
+            'lock_reset_at'           => $lockResetAt,
         ];
 
         // Strict security condition: return vault_key ONLY when lock_mode === 'none'
@@ -70,6 +72,7 @@ final class ApiController
 
         $deviceId = (string)$auth['device_id'];
         $vault = VaultService::getVault($auth['user_id'], $deviceId);
+        $vault['lock_reset_at'] = VaultService::lastLockResetAt((int)$auth['user_id']);
         Response::json($vault, 200);
     }
 

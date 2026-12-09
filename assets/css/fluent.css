@@ -1667,6 +1667,240 @@ button, input, select, textarea {
   display: none;
 }
 
+.forget-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 16px;
+  background: var(--bg-shell);
+}
+
+.forget-card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--bg-card);
+  border: 1px solid var(--stroke-card);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  padding: 28px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.forget-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.forget-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-decoration: none;
+}
+
+.forget-header h1 {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.forget-header p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.forget-steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.forget-step {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--stroke-divider);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.forget-step.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.forget-step.done {
+  background: var(--status-ok-bg);
+  border-color: transparent;
+  color: var(--status-ok);
+}
+
+.forget-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.forget-verified-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--stroke-divider);
+  font-size: 13px;
+}
+
+.forget-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.forget-badge.warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.forget-option-card {
+  border: 1px solid var(--stroke-card);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: border-color 140ms ease;
+}
+
+.forget-option-card.selected {
+  border-color: var(--accent);
+  background: var(--bg-card);
+}
+
+.forget-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.forget-check-row input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.forget-check-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.forget-check-desc {
+  margin-top: 2px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.forget-subfields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--stroke-divider);
+}
+
+.forget-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.forget-actions .btn-primary {
+  flex: 1;
+  height: 38px;
+}
+
+.forget-link {
+  color: var(--accent);
+  font-size: 13px;
+  text-decoration: none;
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+  font-family: inherit;
+}
+
+.forget-link:hover {
+  text-decoration: underline;
+}
+
+.forget-link-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: -4px;
+}
+
+.forget-done-box {
+  text-align: center;
+  padding: 12px 4px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.forget-done-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.forget-done-icon svg {
+  width: 28px;
+  height: 28px;
+}
+
 /* ==================== Mobile Deep Responsive (< 768px) ==================== */
 
 @media (max-width: 767px) {
@@ -1856,6 +2090,10 @@ button, input, select, textarea {
 
   .form-row-2 {
     grid-template-columns: 1fr;
+  }
+
+  .forget-card {
+    padding: 20px 16px;
   }
 
   .toast-container {

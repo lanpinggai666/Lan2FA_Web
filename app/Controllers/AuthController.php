@@ -14,6 +14,8 @@ use Lan2FA\Services\AuthService;
 use Lan2FA\Services\CaptchaVerifier;
 use Lan2FA\Services\Mailer;
 use Lan2FA\Services\OAuthProviderService;
+use Lan2FA\Services\SettingsService;
+use Lan2FA\Services\VaultService;
 
 if (!defined('LAN2FA_ROOT')) {
     http_response_code(403);
@@ -222,5 +224,258 @@ final class AuthController
             Session::set('auth_flash_error', $e->getMessage());
             Response::redirect('/');
         }
+    }
+
+    public static function forgetPage(): void
+    {
+        Session::start();
+        $siteName = SettingsService::get('site_name', 'Lan2FA Cloud');
+        $smtpConfigured = Mailer::isConfigured();
+        $uid = Session::userId();
+        $loggedInUser = null;
+        if ($uid !== null) {
+            $u = AuthService::findUserById($uid);
+            if ($u !== null) {
+                $loggedInUser = [
+                    'user_id'      => (int)$u['id'],
+                    'email'        => (string)$u['email'],
+                    'has_password' => !empty($u['password_hash']),
+                ];
+            }
+        }
+
+        $grant = Session::get('pw_reset_grant');
+        $resetGrant = null;
+        if (is_array($grant) && (int)($grant['expires_at'] ?? 0) >= time()) {
+            $gid = (int)($grant['user_id'] ?? 0);
+            $gu = $gid > 0 ? AuthService::findUserById($gid) : null;
+            if ($gu !== null) {
+                $meta = VaultService::getMetadata($gid, '');
+                $resetGrant = [
+                    'user_id'      => $gid,
+                    'email'        => (string)$gu['email'],
+                    'has_password' => !empty($gu['password_hash']),
+                    'lock_mode'    => $meta['lock_mode'],
+                    'has_vault'    => $meta['has_vault'],
+                    'via'          => (string)($grant['via'] ?? 'email_otp'),
+                ];
+            } else {
+                Session::remove('pw_reset_grant');
+            }
+        } elseif ($grant !== null) {
+            Session::remove('pw_reset_grant');
+        }
+
+        $rawFocus = (string)Request::query('focus', '');
+        $focus = in_array($rawFocus, ['sync', 'account'], true) ? $rawFocus : 'account';
+        $returnTo = Security::sanitizeReturnTo((string)Request::query('return_to', '/'));
+
+        Response::view('forget', [
+            'siteName'  => $siteName,
+            'bootstrap' => [
+                'csrf_token'      => Session::csrfToken(),
+                'site_name'       => $siteName,
+                'captcha'         => CaptchaVerifier::publicClientConfig(),
+                'smtp_configured' => $smtpConfigured,
+                'logged_in_user'  => $loggedInUser,
+                'reset_grant'     => $resetGrant,
+                'focus'           => $focus,
+                'return_to'       => $returnTo,
+            ],
+        ], 200, CaptchaVerifier::activeProvider());
+    }
+
+    public static function forgetSendOtp(): void
+    {
+        Session::requireCsrf(true);
+        $body = Request::json();
+        $captcha = is_array($body['captcha'] ?? null) ? $body['captcha'] : [];
+        if (!CaptchaVerifier::verify($captcha)) {
+            Response::json(['error' => 'captcha_failed', 'message' => '人机验证未通过，请重试。'], 400);
+        }
+
+        $email = strtolower(trim((string)($body['email'] ?? '')));
+        AuthService::sendResetOtp($email);
+
+        Response::json([
+            'ok'      => true,
+            'message' => '如果该邮箱已注册且状态正常，重置验证码已发送（5 分钟内有效）。',
+        ]);
+    }
+
+    public static function forgetVerifyOtp(): void
+    {
+        Session::requireCsrf(true);
+        $body = Request::json();
+        $mode = (string)($body['mode'] ?? 'email_otp');
+
+        if ($mode === 'current_password') {
+            RateLimiter::enforce('reset_curpw_ip', Request::ip(), 12, 600);
+            $captcha = is_array($body['captcha'] ?? null) ? $body['captcha'] : [];
+            if (!CaptchaVerifier::verify($captcha)) {
+                Response::json(['error' => 'captcha_failed', 'message' => '人机验证未通过，请重试。'], 400);
+            }
+            $uid = Session::userId();
+            if ($uid === null) {
+                Response::json(['error' => 'unauthorized', 'message' => '请先登录后再使用当前密码验证。'], 401);
+            }
+            $user = AuthService::findUserById($uid);
+            if ($user === null || empty($user['password_hash'])) {
+                Response::json(['error' => 'no_password', 'message' => '当前账号尚未设置登录密码，请使用邮箱验证码验证。'], 400);
+            }
+            $curPw = (string)($body['current_password'] ?? '');
+            if ($curPw === '' || !Security::verifyPassword($curPw, (string)$user['password_hash'])) {
+                Response::json(['error' => 'invalid_password', 'message' => '当前账号密码错误。'], 400);
+            }
+        } else {
+            $email = strtolower(trim((string)($body['email'] ?? '')));
+            $code  = (string)($body['code'] ?? '');
+            $user  = AuthService::verifyResetOtp($email, $code);
+        }
+
+        $uid = (int)$user['id'];
+        $meta = VaultService::getMetadata($uid, '');
+        $now = time();
+
+        Session::set('pw_reset_grant', [
+            'user_id'           => $uid,
+            'email'             => (string)$user['email'],
+            'verified_at'       => $now,
+            'expires_at'        => $now + 900,
+            'via'               => $mode === 'current_password' ? 'current_password' : 'email_otp',
+            'pending_vault_key' => null,
+        ]);
+
+        Response::json([
+            'ok'           => true,
+            'user_id'      => $uid,
+            'email'        => (string)$user['email'],
+            'has_password' => !empty($user['password_hash']),
+            'lock_mode'    => $meta['lock_mode'],
+            'has_vault'    => $meta['has_vault'],
+            'revision'     => $meta['revision'],
+            'via'          => $mode === 'current_password' ? 'current_password' : 'email_otp',
+        ]);
+    }
+
+    private static function requireResetGrant(): array
+    {
+        $grant = Session::get('pw_reset_grant');
+        if (!is_array($grant) || (int)($grant['expires_at'] ?? 0) < time()) {
+            Session::remove('pw_reset_grant');
+            Response::json(['error' => 'reset_grant_expired', 'message' => '身份验证已超时，请重新验证邮箱或密码。'], 403);
+        }
+        $uid = (int)($grant['user_id'] ?? 0);
+        $user = $uid > 0 ? AuthService::findUserById($uid) : null;
+        if ($user === null) {
+            Session::remove('pw_reset_grant');
+            Response::json(['error' => 'reset_grant_invalid', 'message' => '关联账号不存在或已被禁用。'], 403);
+        }
+        return ['grant' => $grant, 'user' => $user];
+    }
+
+    public static function forgetPrepareVault(): void
+    {
+        Session::requireCsrf(true);
+        ['grant' => $grant, 'user' => $user] = self::requireResetGrant();
+        $uid = (int)$user['id'];
+        RateLimiter::enforce('reset_prep_user', (string)$uid, 20, 600);
+
+        $newVaultKey = Security::generateUserVaultKey();
+        $grant['pending_vault_key'] = $newVaultKey;
+        Session::set('pw_reset_grant', $grant);
+
+        $vault = VaultService::getVault($uid, '');
+        $resp = [
+            'ok'              => true,
+            'user_id'         => $uid,
+            'lock_mode'       => $vault['lock_mode'],
+            'has_vault'       => $vault['payload_b64'] !== '',
+            'revision'        => $vault['revision'],
+            'checksum_sha256' => $vault['checksum_sha256'],
+            'payload_b64'     => $vault['payload_b64'],
+            'new_vault_key'   => $newVaultKey,
+        ];
+        if ($vault['lock_mode'] === 'none' && !empty($vault['vault_key'])) {
+            $resp['current_vault_key'] = $vault['vault_key'];
+        }
+        Response::json($resp);
+    }
+
+    public static function forgetReset(): void
+    {
+        Session::requireCsrf(true);
+        ['grant' => $grant, 'user' => $user] = self::requireResetGrant();
+        $uid = (int)$user['id'];
+        RateLimiter::enforce('reset_commit_user', (string)$uid, 10, 600);
+
+        $body = Request::json();
+        $resetAccountPw = !empty($body['reset_account_password']);
+        $resetSyncLock  = !empty($body['reset_sync_lock']);
+        $revokeOthers   = !empty($body['revoke_other_sessions']);
+
+        if (!$resetAccountPw && !$resetSyncLock) {
+            Response::json(['error' => 'nothing_selected', 'message' => '请至少选择一项要重置的内容。'], 400);
+        }
+
+        $pwHash = null;
+        if ($resetAccountPw) {
+            $newPw = (string)($body['new_password'] ?? '');
+            if (strlen($newPw) < 8 || strlen($newPw) > 128) {
+                Response::json(['error' => 'weak_password', 'message' => '新账号密码长度需在 8 到 128 个字符之间。'], 400);
+            }
+            $pwHash = Security::hashPassword($newPw);
+        }
+
+        $vaultResult = null;
+        if ($resetSyncLock) {
+            $pendingKey = (string)($grant['pending_vault_key'] ?? '');
+            if (strlen($pendingKey) < 32) {
+                Response::json(['error' => 'vault_not_prepared', 'message' => '密钥会话未准备就绪，请刷新后重试。'], 400);
+            }
+            $payloadB64 = (string)($body['payload_b64'] ?? '');
+            $checksum   = (string)($body['checksum_sha256'] ?? '');
+            VaultService::validateLanpPayload($payloadB64, $checksum);
+
+            $reqDev = Request::deviceId();
+            $deviceId = $reqDev !== ''
+                ? (str_starts_with($reqDev, 'web-') ? $reqDev : 'web-' . substr($reqDev, 0, 124))
+                : 'web-forget';
+            $vaultResult = VaultService::resetLockAcrossAllDevices($uid, $payloadB64, $checksum, $pendingKey, $deviceId);
+        }
+
+        if ($pwHash !== null) {
+            $tu = Database::table('users');
+            Database::execute(
+                "UPDATE {$tu} SET password_hash = :ph, updated_at = :now WHERE id = :uid",
+                ['ph' => $pwHash, 'now' => time(), 'uid' => $uid]
+            );
+            AuditLogger::log('account_password_reset', $uid);
+        }
+
+        if ($revokeOthers) {
+            $tt = Database::table('oauth_tokens');
+            Database::execute(
+                "UPDATE {$tt} SET revoked_at = :now WHERE user_id = :uid AND revoked_at IS NULL",
+                ['now' => time(), 'uid' => $uid]
+            );
+            AuditLogger::log('oauth_tokens_revoked_on_reset', $uid);
+        }
+
+        Session::remove('pw_reset_grant');
+        Session::loginUser($uid, (string)$user['role']);
+
+        $meta = VaultService::getMetadata($uid, '');
+        Response::json([
+            'ok'               => true,
+            'user_id'          => $uid,
+            'email'            => (string)$user['email'],
+            'reset_account_pw' => $resetAccountPw,
+            'reset_sync_lock'  => $resetSyncLock,
+            'revoked_sessions' => $revokeOthers,
+            'lock_mode'        => $meta['lock_mode'],
+            'vault'            => $vaultResult,
+            'csrf_token'       => Session::csrfToken(),
+        ]);
     }
 }

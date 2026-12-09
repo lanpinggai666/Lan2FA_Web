@@ -19,12 +19,17 @@ $router = new Router();
 $router->get('/', static fn () => WebController::index());
 $router->get('/api/web/bootstrap', static fn () => WebController::bootstrap());
 
-// --- Web Authentication (Email OTP, Password, Google/Microsoft OAuth, Captcha Gate) ---
+// --- Web Authentication (Email OTP, Password, Google/Microsoft OAuth, Captcha Gate, Password/Lock Reset) ---
 $router->post('/api/web/auth/email/send', static fn () => AuthController::sendEmailOtp());
 $router->post('/api/web/auth/email/verify', static fn () => AuthController::verifyEmailOtp());
 $router->post('/api/web/auth/password', static fn () => AuthController::passwordLogin());
 $router->post('/api/web/auth/captcha-verify', static fn () => AuthController::verifyCaptchaGate());
 $router->post('/api/web/auth/logout', static fn () => AuthController::logout());
+$router->get('/forget', static fn () => AuthController::forgetPage());
+$router->post('/api/web/auth/forget/send', static fn () => AuthController::forgetSendOtp());
+$router->post('/api/web/auth/forget/verify', static fn () => AuthController::forgetVerifyOtp());
+$router->post('/api/web/auth/forget/prepare-vault', static fn () => AuthController::forgetPrepareVault());
+$router->post('/api/web/auth/forget/reset', static fn () => AuthController::forgetReset());
 
 $router->get('/auth/google', static fn () => AuthController::oauthRedirect('google'));
 $router->get('/auth/google/callback', static fn () => AuthController::oauthCallback('google'));

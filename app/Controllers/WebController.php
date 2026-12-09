@@ -62,6 +62,7 @@ final class WebController
                     'other_devices_lock_mode' => $vaultMeta['other_devices_lock_mode'],
                     'lock_required'           => $vaultMeta['lock_required'],
                     'updated_at'              => $vaultMeta['updated_at'],
+                    'lock_reset_at'           => VaultService::lastLockResetAt($uid),
                 ];
                 // Strict rule: ONLY include vault_key when lock_mode === 'none'
                 if ($vaultMeta['lock_mode'] === 'none') {

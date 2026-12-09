@@ -180,6 +180,25 @@ document.addEventListener('visibilitychange', () => {
 
 /* ==================== Persistence (Guest Cookie vs Cloud Vault) ==================== */
 
+async function applySyncResult(res, { silentToast = false } = {}) {
+  state.vault = res.vault;
+  if (res.lockResetToNone) {
+    state.prefs.appLockEnabled = false;
+    state.prefs.appLockSetAt = 0;
+    saveUiPrefs(state.prefs);
+    state.appLocked = false;
+    await clearCachedKey(GUEST_KEY_SCOPE);
+  }
+  await recomputeAllCodes();
+  updateChromeStatus();
+  renderCurrentView();
+  if (res.lockResetToNone) {
+    showToast('已在其他端重置应用锁，全平台已关闭应用锁', 'success');
+  } else if (!silentToast) {
+    showToast(res.changed ? '同步完成' : '已是最新', 'success');
+  }
+}
+
 async function persistVault({ forcePush = false } = {}) {
   if (syncEngine.isLoggedIn()) {
     if (!forcePush && !state.prefs.autoSync) {
@@ -204,6 +223,15 @@ async function persistVault({ forcePush = false } = {}) {
     } catch (err) {
       if (err.message === 'NEED_UNLOCK') {
         openSyncPasswordModal({ pendingSave: true });
+      } else if (err.status === 409 || err.code === 'conflict') {
+        try {
+          const synced = await syncEngine.syncNow(state.vault, currentDeviceLockMode(), {
+            skipIdbCache: Boolean(state.prefs.appLockEnabled),
+          });
+          await applySyncResult(synced, { silentToast: true });
+        } catch (syncErr) {
+          showToast('同步冲突处理失败：' + syncErr.message, 'error');
+        }
       } else {
         showToast('同步失败：' + err.message, 'error');
       }
@@ -1065,11 +1093,7 @@ function renderSyncView(mount) {
           const res = await syncEngine.syncNow(state.vault, currentDeviceLockMode(), {
             skipIdbCache: Boolean(state.prefs.appLockEnabled),
           });
-          state.vault = res.vault;
-          await recomputeAllCodes();
-          updateChromeStatus();
-          renderCurrentView();
-          showToast(res.changed ? '同步完成' : '已是最新', 'success');
+          await applySyncResult(res);
         } catch (err) {
           if (err.message === 'NEED_UNLOCK') openSyncPasswordModal();
           else showToast('同步失败：' + err.message, 'error');
@@ -2215,6 +2239,9 @@ function openLoginModal() {
   const panePw = el('div', { hidden: true, style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
     el('div', { class: 'form-field' }, el('label', { text: '电子邮箱' }), pwEmail),
     el('div', { class: 'form-field' }, el('label', { text: '密码' }), pwPass),
+    el('div', { class: 'forget-link-row' },
+      el('a', { class: 'forget-link', href: '/forget?focus=account', text: '忘记密码？' })
+    ),
     el('button', {
       type: 'button',
       class: 'btn btn-primary',
@@ -2374,6 +2401,7 @@ async function performLogout() {
     state.sessions = [];
     state.promptedAccountPassword = false;
     state.prefs.appLockEnabled = false;
+    state.prefs.appLockSetAt = 0;
     saveUiPrefs(state.prefs);
     if (res?.bootstrap?.csrf_token) setCsrfToken(res.bootstrap.csrf_token);
     document.getElementById('navAdminLink')?.remove();
@@ -2407,6 +2435,9 @@ function openSyncPasswordModal({ migratingGuest = false, guestVaultSnapshot = nu
       el('p', { style: { margin: 0, color: 'var(--text-secondary)' }, text: descText }),
       alertEl,
       el('div', { class: 'form-field' }, el('label', { text: pwLabel }), pw1),
+      el('div', { class: 'forget-link-row' },
+        el('a', { class: 'forget-link', href: '/forget?focus=sync', text: `忘记${pwLabel}？前往重置并关闭应用锁` })
+      ),
       captchaContainer,
     ],
     footer: [
@@ -2514,6 +2545,7 @@ function openGuestUpgradeToPasswordModal(guestEncBytes, remoteVault) {
             await clearCachedKey(GUEST_KEY_SCOPE);
             state.vault = pushed.vault;
             state.prefs.appLockEnabled = true;
+            state.prefs.appLockSetAt = Math.floor(Date.now() / 1000);
             saveUiPrefs(state.prefs);
             await recomputeAllCodes();
             closeModal();
@@ -2578,6 +2610,7 @@ function openWebAppPasswordModal({ isEdit = false, onCancel = null } = {}) {
             const res = await syncEngine.enableOrChangeAppPassword(pw1.value, state.vault);
             state.vault = res.vault;
             state.prefs.appLockEnabled = true;
+            state.prefs.appLockSetAt = Math.floor(Date.now() / 1000);
             saveUiPrefs(state.prefs);
             closeModal();
             updateChromeStatus();
@@ -2607,6 +2640,9 @@ function openDisableWebAppLockModal(onCancel) {
       el('p', { style: { margin: 0, color: 'var(--text-secondary)' }, text: `请输入当前${pwLabel}以确认关闭应用锁。` }),
       alertEl,
       el('div', { class: 'form-field' }, el('label', { text: pwLabel }), pw),
+      el('div', { class: 'forget-link-row' },
+        el('a', { class: 'forget-link', href: '/forget?focus=sync', text: `忘记${pwLabel}？前往重置` })
+      ),
     ],
     footer: [
       el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => { closeModal(); onCancel?.(); } }),
@@ -2623,6 +2659,7 @@ function openDisableWebAppLockModal(onCancel) {
             const res = await syncEngine.disableWebAppLock(pw.value, state.vault);
             state.vault = res.vault;
             state.prefs.appLockEnabled = false;
+            state.prefs.appLockSetAt = 0;
             saveUiPrefs(state.prefs);
             closeModal();
             updateChromeStatus();
@@ -2655,6 +2692,9 @@ function openChangeSyncPasswordModal() {
     body: [
       alertEl,
       el('div', { class: 'form-field' }, el('label', { text: '当前同步密码' }), curPw),
+      el('div', { class: 'forget-link-row' },
+        el('a', { class: 'forget-link', href: '/forget?focus=sync', text: '忘记同步密码？前往重置并关闭全平台应用锁' })
+      ),
       el('div', { class: 'form-field' }, el('label', { text: '新同步密码' }), pw1),
       el('div', { class: 'form-field' }, el('label', { text: '确认密码' }), pw2),
     ],
@@ -2988,6 +3028,7 @@ async function initializeCloudSessionAfterLogin() {
 
     if (syncEngine.lockMode === 'none' && state.prefs.appLockEnabled && !lockedGuestRawBytes) {
       state.prefs.appLockEnabled = false;
+      state.prefs.appLockSetAt = 0;
       saveUiPrefs(state.prefs);
     } else if (state.prefs.appLockEnabled && syncEngine.lockMode !== 'none') {
       engageAppLock();

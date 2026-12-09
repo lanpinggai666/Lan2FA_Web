@@ -87,9 +87,12 @@ $pageData = json_encode([
           <label for="oaPwEmail">电子邮箱</label>
           <input type="email" class="fluent-input" id="oaPwEmail" placeholder="name@example.com">
         </div>
-        <div class="form-field" style="margin-bottom:14px;">
+        <div class="form-field" style="margin-bottom:8px;">
           <label for="oaPwPass">密码</label>
           <input type="password" class="fluent-input" id="oaPwPass" autocomplete="current-password">
+        </div>
+        <div class="forget-link-row" style="margin-bottom:12px;">
+          <a class="forget-link" href="/forget?focus=account">忘记密码？</a>
         </div>
         <button type="button" class="btn btn-primary" id="btnOaPwLogin" style="width:100%;height:38px;">登录</button>
       </div>

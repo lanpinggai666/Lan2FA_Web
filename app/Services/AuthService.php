@@ -357,6 +357,168 @@ final class AuthService
     }
 
     /**
+     * Sends a 6-digit email OTP specifically scoped for password / lock recovery.
+     * Uses purpose-prefixed SHA-256 hash ('reset|...') and does not reveal user existence.
+     */
+    public static function sendResetOtp(string $email): void
+    {
+        $email = strtolower(trim($email));
+        if ($email === '' || strlen($email) > 255 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            Response::json(['error' => 'invalid_email', 'message' => '请输入有效的电子邮箱地址。'], 400);
+        }
+
+        if (!Mailer::isConfigured()) {
+            Response::json(['error' => 'smtp_not_configured', 'message' => '管理员尚未配置邮件服务，无法发送重置验证码。'], 503);
+        }
+
+        $ip = Request::ip();
+        RateLimiter::enforce('reset_otp_ip', $ip, 15, 600);
+        RateLimiter::enforce('reset_otp_email', Security::sha256($email), 8, 600);
+
+        $tu = Database::table('users');
+        $user = Database::fetchOne(
+            "SELECT id, email, is_active FROM {$tu} WHERE email = :email LIMIT 1",
+            ['email' => $email]
+        );
+        if ($user === null || (int)$user['is_active'] !== 1) {
+            // Silent return to prevent user enumeration and avoid auto-registering accounts
+            return;
+        }
+
+        $lockName = 'lan2fa_reset_' . Security::sha256($email);
+        $lockRow = Database::fetchOne('SELECT GET_LOCK(:lname, 5) AS acquired', ['lname' => $lockName]);
+        if ((int)($lockRow['acquired'] ?? 0) !== 1) {
+            Response::json(['error' => 'busy', 'message' => '请求正在处理，请稍后再试。'], 429);
+        }
+
+        try {
+            $now = time();
+            $to = Database::table('email_otps');
+            $recent = Database::fetchOne(
+                "SELECT id, created_at FROM {$to} WHERE email = :email ORDER BY id DESC LIMIT 1",
+                ['email' => $email]
+            );
+            if ($recent !== null && ($now - (int)$recent['created_at']) < self::EMAIL_COOLDOWN) {
+                $wait = self::EMAIL_COOLDOWN - ($now - (int)$recent['created_at']);
+                Response::json([
+                    'error'       => 'cooldown',
+                    'message'     => "发送过于频繁，请 {$wait} 秒后再试。",
+                    'retry_after' => $wait,
+                ], 429);
+            }
+
+            $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+            $codeHash = Security::sha256('reset|' . $email . '|' . $code);
+
+            Database::execute(
+                "UPDATE {$to} SET consumed_at = :now WHERE email = :email AND consumed_at IS NULL",
+                ['now' => $now, 'email' => $email]
+            );
+
+            Database::execute(
+                "INSERT INTO {$to} (email, code_hash, attempts, expires_at, ip, created_at)
+                 VALUES (:email, :hash, 0, :exp, :ip, :now)",
+                [
+                    'email' => $email,
+                    'hash'  => $codeHash,
+                    'exp'   => $now + self::EMAIL_OTP_TTL,
+                    'ip'    => $ip,
+                    'now'   => $now,
+                ]
+            );
+        } finally {
+            Database::fetchOne('SELECT RELEASE_LOCK(:lname)', ['lname' => $lockName]);
+        }
+
+        Mailer::sendResetOtpEmail($email, $code);
+        AuditLogger::log('reset_otp_sent', (int)$user['id']);
+    }
+
+    /**
+     * Verifies a password/lock recovery OTP code with transactional row lock and max-attempt enforcement.
+     */
+    public static function verifyResetOtp(string $email, string $code): array
+    {
+        $email = strtolower(trim($email));
+        $code  = preg_replace('/\D+/', '', trim($code)) ?? '';
+        if ($email === '' || strlen($email) > 255 || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+            Response::json(['error' => 'invalid_email', 'message' => '请输入有效的电子邮箱地址。'], 400);
+        }
+        if (strlen($code) !== 6) {
+            Response::json(['error' => 'invalid_code', 'message' => '请输入 6 位数字验证码。'], 400);
+        }
+
+        $ip = Request::ip();
+        RateLimiter::enforce('reset_verify_ip', $ip, 25, 600);
+        RateLimiter::enforce('reset_verify_email', Security::sha256($email), 10, 600);
+
+        $now = time();
+        $to  = Database::table('email_otps');
+        $tu  = Database::table('users');
+
+        Database::beginTransaction();
+        try {
+            $row = Database::fetchOne(
+                "SELECT id, code_hash, attempts, expires_at
+                 FROM {$to}
+                 WHERE email = :email AND consumed_at IS NULL
+                 ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                ['email' => $email]
+            );
+
+            if ($row === null || (int)$row['expires_at'] < $now || (int)$row['attempts'] >= self::EMAIL_OTP_MAX_TRY) {
+                Database::commit();
+                Response::json(['error' => 'otp_invalid', 'message' => '验证码无效、已过期或尝试次数过多，请重新获取。'], 400);
+            }
+
+            $expectedHash = Security::sha256('reset|' . $email . '|' . $code);
+            if (!hash_equals((string)$row['code_hash'], $expectedHash)) {
+                $newAttempts = (int)$row['attempts'] + 1;
+                if ($newAttempts >= self::EMAIL_OTP_MAX_TRY) {
+                    Database::execute(
+                        "UPDATE {$to} SET attempts = :att, consumed_at = :now WHERE id = :id",
+                        ['att' => $newAttempts, 'now' => $now, 'id' => (int)$row['id']]
+                    );
+                } else {
+                    Database::execute(
+                        "UPDATE {$to} SET attempts = :att WHERE id = :id",
+                        ['att' => $newAttempts, 'id' => (int)$row['id']]
+                    );
+                }
+                Database::commit();
+                $left = max(0, self::EMAIL_OTP_MAX_TRY - $newAttempts);
+                Response::json([
+                    'error'   => 'otp_mismatch',
+                    'message' => $left > 0 ? "验证码错误，还可尝试 {$left} 次。" : '验证码错误次数过多，请重新获取。',
+                ], 400);
+            }
+
+            Database::execute(
+                "UPDATE {$to} SET consumed_at = :now WHERE id = :id",
+                ['now' => $now, 'id' => (int)$row['id']]
+            );
+
+            $user = Database::fetchOne(
+                "SELECT id, email, display_name, password_hash, role, email_verified, is_active, last_login_at, created_at
+                 FROM {$tu} WHERE email = :email LIMIT 1",
+                ['email' => $email]
+            );
+            if ($user === null || (int)$user['is_active'] !== 1) {
+                Database::commit();
+                Response::json(['error' => 'otp_invalid', 'message' => '验证码无效或账号不可用。'], 400);
+            }
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        AuditLogger::log('reset_otp_verified', (int)$user['id']);
+        return $user;
+    }
+
+    /**
      * Authenticates an API request via:
      * 1. Authorization: Bearer <access_token>
      * 2. X-API-Key: <api_key>

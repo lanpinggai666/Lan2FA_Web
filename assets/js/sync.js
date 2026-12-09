@@ -17,6 +17,41 @@ import {
   saveCachedKey,
   sha256Hex,
 } from './crypto-lanp.js';
+
+const SYNC_META_KEY = 'lan2fa_sync_meta_v1';
+const UI_PREFS_KEY = 'lan2fa_ui_prefs_v1';
+
+function isUnacknowledgedLockReset(remoteResetAt) {
+  if (!remoteResetAt || remoteResetAt <= 0) return false;
+  let lastHandled = 0;
+  let lockSetAt = 0;
+  try {
+    const rawMeta = localStorage.getItem(SYNC_META_KEY);
+    if (rawMeta) lastHandled = Number(JSON.parse(rawMeta).lastHandledResetAt || 0);
+  } catch {
+    lastHandled = 0;
+  }
+  try {
+    const rawPrefs = localStorage.getItem(UI_PREFS_KEY);
+    if (rawPrefs) lockSetAt = Number(JSON.parse(rawPrefs).appLockSetAt || 0);
+  } catch {
+    lockSetAt = 0;
+  }
+  return remoteResetAt > lastHandled && remoteResetAt >= lockSetAt;
+}
+
+function markLockResetHandled(remoteResetAt) {
+  if (!remoteResetAt || remoteResetAt <= 0) return;
+  try {
+    const rawMeta = localStorage.getItem(SYNC_META_KEY);
+    const meta = rawMeta ? JSON.parse(rawMeta) : {};
+    meta.lastHandledResetAt = Number(remoteResetAt);
+    meta.lastServerLockMode = 'none';
+    localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore storage errors
+  }
+}
 import {
   clearGuestCookies,
   emptyVault,
@@ -465,7 +500,25 @@ export class CloudSyncEngine {
       this.lastSyncedAt = Number(remote.updated_at || 0);
       if (remote.vault_key && this.lockMode === 'none') this.vaultKey = remote.vault_key;
 
-      const targetLockMode = lockModeRank(deviceLockMode) > lockModeRank(this.lockMode) ? deviceLockMode : this.lockMode;
+      const remoteResetAt = Number(remote.lock_reset_at || 0);
+      let effDeviceLockMode = deviceLockMode;
+      let lockResetToNone = false;
+      if (this.lockMode === 'none' && remoteResetAt > 0) {
+        if (deviceLockMode !== 'none' && isUnacknowledgedLockReset(remoteResetAt)) {
+          effDeviceLockMode = 'none';
+          lockResetToNone = true;
+          if (this.vaultKey) {
+            const pbkdf2Key = await importPbkdf2Key(this.vaultKey);
+            this.unlockedKey = { pbkdf2Key, aesKey: null, salt: null, iterations: 300000 };
+            await clearCachedKey(this.keyScope());
+          }
+          markLockResetHandled(remoteResetAt);
+        } else if (deviceLockMode === 'none') {
+          markLockResetHandled(remoteResetAt);
+        }
+      }
+
+      const targetLockMode = lockModeRank(effDeviceLockMode) > lockModeRank(this.lockMode) ? effDeviceLockMode : this.lockMode;
 
       if (!remote.payload_b64 || remoteRev === 0) {
         this.revision = 0;
@@ -493,13 +546,13 @@ export class CloudSyncEngine {
 
       if (remoteStr !== mergedStr || targetLockMode !== this.lockMode) {
         const pushed = await this.pushVault(merged, {
-          deviceLockMode,
+          deviceLockMode: effDeviceLockMode,
           lockMode: targetLockMode,
           skipIdbCache,
         });
-        return { vault: pushed.vault, changed: true };
+        return { vault: pushed.vault, changed: true, lockResetToNone };
       }
-      return { vault: merged, changed: false };
+      return { vault: merged, changed: false, lockResetToNone };
     } finally {
       this.syncing = false;
     }
